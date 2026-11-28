@@ -1564,10 +1564,12 @@ async function testDisableBase() {
       const sessions = new Map([
         ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
         ["ses_variant_child", { id: "ses_variant_child", parentID: "ses_parent" }],
+        ["ses_light_child", { id: "ses_light_child", parentID: "ses_parent" }],
         ["ses_base_child", { id: "ses_base_child", parentID: "ses_parent" }],
       ])
       const partsByChild = new Map([
         ["ses_variant_child", { id: "prt_v", type: "tool", tool: "task", callID: "call_v", state: { status: "completed", input: { subagent_type: "explore-seek" }, metadata: { sessionId: "ses_variant_child", agentVariants: { alias: "explore-seek" } } } }],
+        ["ses_light_child", { id: "prt_l", type: "tool", tool: "task", callID: "call_l", state: { status: "completed", input: { subagent_type: "explore-light" }, metadata: { sessionId: "ses_light_child", agentVariants: { alias: "explore-light" } } } }],
         ["ses_base_child", { id: "prt_b", type: "tool", tool: "task", state: { status: "completed", input: { subagent_type: "explore" }, metadata: { sessionId: "ses_base_child" } } }],
       ])
       const fakeClient = {
@@ -1605,18 +1607,46 @@ async function testDisableBase() {
       await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb3" }, { args: planArgs })
       assert(planArgs.subagent_type === "plan", "enabled parent with default_variant is never rewritten")
 
-      // Continuations are untouched by the fallback: variant-child base
-      // resumes still get the counterpart hint, base-child resumes run base.
-      let resumeRejected
+      // Continuations resolve through the same fallback once the task id is
+      // validated: typing the base means typing its default variant.
+      // (1) A child that ran the default variant continues as it - allowed,
+      //     annotated, model-bound, alias restored on the persisted input.
+      const seekResume = { subagent_type: "explore", prompt: "x", description: "second round", task_id: "ses_variant_child" }
+      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb4" }, { args: seekResume })
+      assert(seekResume.subagent_type === "explore", `base resume of the default-variant child is not rejected and executes as the parent (got ${seekResume.subagent_type})`)
+      assert(seekResume.description === "second round (@explore-seek)", `base resume is annotated as the default variant (got ${seekResume.description})`)
+      const seekResumeMessage = { message: { model: { providerID: "closedrouter", modelID: "glm-5.3" } }, parts: [] }
+      await hooks["chat.message"]({ sessionID: "ses_variant_child", agent: "explore" }, seekResumeMessage)
+      assert(seekResumeMessage.message.model.modelID === "muse-spark-1.3-contributor-free", `resumed child runs the default variant's model (got ${seekResumeMessage.message.model.modelID})`)
+      await hooks["tool.execute.after"]({ tool: "task", sessionID: "ses_parent", callID: "fb4", args: seekResume }, { title: "second round (@explore-seek)", output: "ok" })
+      assert(seekResume.subagent_type === "explore-seek", `persisted input reads as the default variant call (got ${seekResume.subagent_type})`)
+
+      // (2) A child that ran ANOTHER variant: the base resolves to seek, so
+      //     this is a cross-variant switch - rejected naming both, allowed
+      //     only with the deliberate "[switch]" opt-in.
+      const lightResume = { subagent_type: "explore", prompt: "x", description: "second round", task_id: "ses_light_child" }
+      let switchRejected
       try {
-        await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb4" }, { args: { subagent_type: "explore", prompt: "x", task_id: "ses_variant_child" } })
+        await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb6" }, { args: lightResume })
       } catch (error) {
-        resumeRejected = error
+        switchRejected = error
       }
-      assert(resumeRejected && /belongs to variant "explore-seek"/.test(String(resumeRejected?.message)), "base resume of a variant child keeps the counterpart rejection")
-      const resumeArgs = { subagent_type: "explore", prompt: "x", task_id: "ses_base_child" }
-      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb5" }, { args: resumeArgs })
-      assert(resumeArgs.subagent_type === "explore", "base resume of a base child is never rewritten")
+      const switchMessage = String(switchRejected?.message)
+      assert(switchRejected && /ran variant "explore-light" \(variant "light"\)/.test(switchMessage), `base resume of another variant's child is rejected (got ${switchMessage})`)
+      assert(/not "explore-seek" \(variant "seek" - the base "explore" resolves to it\)\./.test(switchMessage), `rejection explains that the base resolves to the default variant (got ${switchMessage})`)
+      assert(/\[switch\]/.test(switchMessage), "rejection still teaches the deliberate-switch opt-in")
+      const switchedResume = { subagent_type: "explore", prompt: "x", description: "second round [switch]", task_id: "ses_light_child" }
+      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb7" }, { args: switchedResume })
+      assert(switchedResume.subagent_type === "explore", `[switch] base resume is allowed and executes as the parent (got ${switchedResume.subagent_type})`)
+      assert(switchedResume.description === "second round [switch] (@explore-seek ← explore-light)", `[switch] base resume is annotated as a switch to the default variant (got ${switchedResume.description})`)
+
+      // (3) A child with no variant on record (a pre-variant base task):
+      //     continues as the default variant, exactly what a fresh base
+      //     call gets today.
+      const baseResume = { subagent_type: "explore", prompt: "x", description: "resume base child", task_id: "ses_base_child" }
+      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "fb5" }, { args: baseResume })
+      assert(baseResume.subagent_type === "explore", `base resume of an unattributed child executes as the parent (got ${baseResume.subagent_type})`)
+      assert(baseResume.description === "resume base child (@explore-seek)", `base resume of an unattributed child is annotated as the default variant (got ${baseResume.description})`)
     } finally {
       process.env.USERPROFILE = realProfile
       process.env.HOME = realHome

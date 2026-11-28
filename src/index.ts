@@ -1641,11 +1641,13 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
       const continuationArg = args.task_id ?? args.sessionID
       const continuation = typeof continuationArg === "string" && continuationArg ? continuationArg : undefined
       let staticRoute = virtualRoutes.get(args.subagent_type)
-      // Base-disable FALLBACK rewrite: fresh direct calls to a hidden base
-      // with a default variant are rewritten to that variant's alias - the
+      // Base-disable FALLBACK rewrite: direct calls to a hidden base with a
+      // default variant are rewritten to that variant's alias - the
       // persisted input and replay then read as if the model had called the
-      // variant directly (no "base was desired" signal anywhere). Fresh
-      // calls only: continuations keep the resume rules.
+      // variant directly (no "base was desired" signal anywhere).
+      // Continuations resolve the same way, but only once the task id is
+      // validated (below), so the resume guard can match the child's
+      // recorded variant against the default variant.
       if (!staticRoute && !continuation && defaultReroutes.has(args.subagent_type)) {
         const rerouted = defaultReroutes.get(args.subagent_type)!
         debugLog(debugEnabled(), "AGENT-VARIANTS reroute (default variant)", `${args.subagent_type} -> ${rerouted}`)
@@ -1700,6 +1702,15 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
         if (info.parentID && info.parentID !== hookInput.sessionID) {
           throw new Error(`Task ${continuation} belongs to a different parent session - start a new task instead.`)
         }
+        // The base resolves to its default variant on resumes too: typing
+        // "explore" means the same as typing "explore-seek". The call then
+        // continues as that variant, and the guard matches the child's
+        // recorded variant against it exactly as for a direct alias call.
+        let viaDefaultFallback = false
+        if (!staticRoute && defaultReroutes.has(args.subagent_type)) {
+          staticRoute = virtualRoutes.get(defaultReroutes.get(args.subagent_type)!)
+          viaDefaultFallback = staticRoute !== undefined
+        }
         // Variant-key resume matching: a continuation may switch the parent
         // agent (explore -> general) only when the variant KEY matches
         // (seek <-> seek). The child's recorded variant comes from the
@@ -1747,7 +1758,7 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
                     .filter((route) => route.key === recordedKey && route.alias !== recordedAlias)
                     .map((route) => route.alias)
                   throw new Error(
-                    `Task ${continuation} ran variant "${recordedAlias}" (variant "${recordedKey}") - resume it with "${recordedAlias}"${flips.length > 0 ? ` or its counterpart "${flips.join('", "')}"` : ""}, not "${staticRoute.alias}" (variant "${staticRoute.key}").${SWITCH_VARIANT_HINT}`,
+                    `Task ${continuation} ran variant "${recordedAlias}" (variant "${recordedKey}") - resume it with "${recordedAlias}"${flips.length > 0 ? ` or its counterpart "${flips.join('", "')}"` : ""}, not "${staticRoute.alias}" (variant "${staticRoute.key}"${viaDefaultFallback ? ` - the base "${args.subagent_type}" resolves to it` : ""}).${SWITCH_VARIANT_HINT}`,
                   )
                 }
               }
