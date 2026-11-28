@@ -1198,7 +1198,7 @@ function changedMessageParts(messages: any[], routes: Map<string, RuntimeRoute>)
   return { cleaned, changed, replayOnly }
 }
 
-async function persistCleanedParts(client: any, directory: string, parts: ChangedPart[], routes: Map<string, RuntimeRoute>, debugEnabledFlag: boolean, label = "history") {
+async function persistCleanedParts(client: any, directory: string, parts: ChangedPart[], routes: Map<string, RuntimeRoute>, debugEnabledFlag: boolean, label = "history", route?: RuntimeRoute) {
   const failures: Array<{ id: string; message: string }> = []
   const rawClient = client?._client
   if (!rawClient?.patch) {
@@ -1213,11 +1213,11 @@ async function persistCleanedParts(client: any, directory: string, parts: Change
     debugLog(debugEnabledFlag, `Agent variant ${label} repair diff`, `${part.id}: cleaned=${entry.cleaned}; ${diffSnippet(entry.before, entry.after)}`)
     try {
       // Re-read the CURRENT stored part before writing. The hook snapshot can
-      // be stale relative to OpenCode's own writes (the processor completes
-      // the part right after tool.execute.after returns); PATCHing a stale
-      // whole-part snapshot can land after that final write and revert the
-      // part to running forever. Only completed task parts are repaired -
-      // `completed` is terminal in OpenCode's processor, so the fresh read
+      // be stale relative to OpenCode's own writes (the processor records the
+      // outcome only after the tool call ends); PATCHing a stale whole-part
+      // snapshot can land after that final write and revert the part to
+      // running forever. Only terminal task parts are repaired - `completed`
+      // and `error` are terminal in OpenCode's processor, so the fresh read
       // has no further writer to race against.
       const fresh = await getStoredPart(client, directory, part)
       if (!fresh) {
@@ -1229,15 +1229,28 @@ async function persistCleanedParts(client: any, directory: string, parts: Change
         debugLog(debugEnabledFlag, `Agent variant ${label} repair skipped`, `${part.id}: stored status=${freshStatus ?? "unknown"}; only terminal (completed/error) task parts are repaired`)
         continue
       }
-      const freshCopy = structuredClone(fresh)
-      const freshScrub = scrubParts([freshCopy], { routes })
-      if (freshScrub.count === 0) continue
+      // Re-derive the cleaning from the fresh read. A live repair knows the
+      // call's route, which also covers parts carrying no alias evidence of
+      // their own: failed and aborted calls get neither the after-hook's
+      // metadata stamp nor a legacy alias key, so the alias-less scrub alone
+      // would never recognize them.
+      let toWrite: any
+      let freshCount: number
+      if (route) {
+        const recleaned = cleanTaskPartForRoute(fresh, route, routes)
+        toWrite = recleaned.part
+        freshCount = recleaned.cleaned
+      } else {
+        toWrite = structuredClone(fresh)
+        freshCount = scrubParts([toWrite], { routes }).count
+      }
+      if (freshCount === 0) continue
       const result = await safeClientCall(() =>
         rawClient.patch({
           url: "/session/{sessionID}/message/{messageID}/part/{partID}",
           path: { sessionID: part.sessionID, messageID: part.messageID, partID: part.id },
           query: { directory },
-          body: freshCopy,
+          body: toWrite,
           headers: { "content-type": "application/json" },
         }),
       )
@@ -1333,7 +1346,7 @@ async function repairLiveTaskPart(input: { client: any; directory: string; sessi
       debugLog(input.debug, "Agent variant live repair skipped", `${stored.id}: already clean`)
       return
     }
-    const repair = await persistCleanedParts(input.client, input.directory, [cleaned], input.routes, input.debug, "live")
+    const repair = await persistCleanedParts(input.client, input.directory, [cleaned], input.routes, input.debug, "live", input.route)
     if (repair.repaired === 1) {
       debugLog(input.debug, "Agent variant live repair complete", `${stored.id}: repaired current task part for ${input.route.alias}`)
       return
@@ -1902,6 +1915,35 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
         debug: sidecar.debug,
       }).catch((error) => debugLog(sidecar.debug, "Agent variant live repair error", `${hookInput.callID}: ${error instanceof Error ? error.message : String(error)}`))
       await debugToast(input.client, sidecar.debug, "Agent variant result annotated", `${routeSummary(route)}; cleaned task input fields=${cleanedArgs.count}`)
+    },
+    // OpenCode triggers tool.execute.after only when the tool succeeds (the
+    // after hook follows `item.execute` with no finally), so a failed or
+    // aborted task call never reaches it: the route stayed booked for that
+    // call and the stored part kept the execution agent name. The part
+    // update that records the outcome does arrive here, so finish the call
+    // on it. On success the after-hook has already released the route (the
+    // part is only completed after the tool returns), which makes this a
+    // no-op there.
+    event: async ({ event }) => {
+      if (event.type !== "message.part.updated") return
+      const part = event.properties.part
+      if (part.type !== "tool" || part.tool !== "task") return
+      const route = byCall.get(part.callID)
+      if (!route) return
+      const status = part.state.status
+      if (status !== "completed" && status !== "error") return
+      byCall.delete(part.callID)
+      takePendingByCallID(pending, part.callID)
+      unbindSessionRoutes(bySession, route)
+      void repairLiveTaskPart({
+        client: input.client,
+        directory: input.directory,
+        sessionID: part.sessionID,
+        callID: part.callID,
+        route,
+        routes: new Map(virtualRoutes),
+        debug: sidecar.debug,
+      }).catch((error) => debugLog(sidecar.debug, "Agent variant live repair error", `${part.callID}: ${error instanceof Error ? error.message : String(error)}`))
     },
     "chat.message": async (hookInput, output) => {
       const markerRoute = takeMarkerRoute(output.parts as any[], tokenRoutes)

@@ -98,8 +98,8 @@
 9. When no variant route matched but the child is a provable base task call (parent task part exists, no variant alias in metadata), `applyProfileBaseParent()` resolves the active profile and applies its parent model patch to the child message so non-variant children still honor profile overrides — `src/index.ts`
 10. `chat.params` hook patches temperature, top_p, and options on API requests — `src/index.ts`
 11. `experimental.chat.system.transform` hook patches the system prompt with variant prepend/append — `src/index.ts`
-12. `tool.execute.after` hook stores minimal internal metadata (`agentVariants.alias`, `agentVariants.routedAgent`), scrubs all routing artifacts from task output, and clears the route's session bindings so later continuations resolve their own model — `src/index.ts`
-13. `experimental.chat.messages.transform` strips route markers and routing metadata from replayed chat history before any model sees it; when stored task parts contain residual artifacts, they are repaired via the session message API with read-back verification, and only completed task parts are ever rewritten (a running or unknown-status part is left untouched and retried) — `src/index.ts`
+12. `tool.execute.after` hook stores minimal internal metadata (`agentVariants.alias`, `agentVariants.routedAgent`), scrubs all routing artifacts from task output, and clears the route's session bindings so later continuations resolve their own model; OpenCode triggers that hook only when the tool succeeds, so failed and aborted task calls are finalized by the `event` hook instead: a terminal task part whose call is still booked releases the route and runs the same live repair with the call's route, the only alias evidence a failed part has — `src/index.ts`
+13. `experimental.chat.messages.transform` strips route markers and routing metadata from replayed chat history before any model sees it; when stored task parts contain residual artifacts, they are repaired via the session message API with read-back verification, and only terminal (completed or error) task parts are ever rewritten (a running or unknown-status part is left untouched and retried) — `src/index.ts`
 
 **Wizard Config Editing:**
 
@@ -124,7 +124,7 @@
 **RuntimeRoute:**
 - Purpose: Tracks a resolved variant alias with its parent agent, target agent, effective model, patch data, and the active profile (if any) that shaped it at runtime
 - Location: `src/index.ts`
-- Pattern: In-memory lookup object stored in `virtualRoutes`, `pending`, `bySession`, and `byCall` maps; session bindings are tracked on the route (`boundSessions`) and cleared in `tool.execute.after` so post-call messages to a subagent session never inherit a stale route
+- Pattern: In-memory lookup object stored in `virtualRoutes`, `pending`, `bySession`, and `byCall` maps; session bindings are tracked on the route (`boundSessions`) and cleared when the call ends (`tool.execute.after` on success, the `event` hook's terminal task-part update on failure or abort) so post-call messages to a subagent session never inherit a stale route
 
 **HiddenBaseParents:**
 - Purpose: The set of sidecar-managed parents whose base is hidden so only their variants are directly callable

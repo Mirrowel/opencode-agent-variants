@@ -2242,6 +2242,122 @@ async function testCandidateAttribution() {
   }
 }
 
+// Resolves once `predicate` holds, or after `ms`, whichever comes first.
+async function settlesWithin(predicate, ms) {
+  const deadline = Date.now() + ms
+  let wait = 5
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, wait))
+    wait = Math.min(wait * 2, 100)
+  }
+  return predicate()
+}
+
+async function testFailedCallFinalization() {
+  // OpenCode runs the task tool through the generic tool wrapper, which
+  // triggers tool.execute.after only after `item.execute` succeeds. A failed
+  // or aborted subagent therefore never reaches the after-hook: the host
+  // records the outcome itself (terminal part, execution agent name left in
+  // the stored input, no alias metadata) and publishes message.part.updated.
+  // AV has to finish the call on that event, or the stored part keeps
+  // reading as the parent agent forever.
+  const sidecar = emptyConfig()
+  sidecar.agents = { explore: { parent: {}, variants: { seek: { name: "explore-seek", model: "opencode/muse-spark-1.3-contributor-free" } } } }
+  const tmpHome = mkdtempSync(path.join(tmpdir(), "av-failed-call-"))
+  mkdirSync(path.join(tmpHome, ".config", "opencode"), { recursive: true })
+  writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
+  const realProfile = process.env.USERPROFILE
+  const realHome = process.env.HOME
+  process.env.USERPROFILE = tmpHome
+  process.env.HOME = tmpHome
+  try {
+    const sessions = new Map([
+      ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
+      ["ses_fail_child", { id: "ses_fail_child", parentID: "ses_parent" }],
+    ])
+    // The parent's stored task parts, newest last. `parts[1]` is the call
+    // under test; the host fills its input when it writes the part, from
+    // the args object as it stands at that moment.
+    const makeRig = () => {
+      const parts = [
+        { id: "prt_prev", type: "tool", tool: "task", callID: "call_prev", state: { status: "completed", input: { subagent_type: "explore-seek" }, metadata: { sessionId: "ses_fail_child", agentVariants: { alias: "explore-seek" } } } },
+        { id: "prt_cur", messageID: "msg_cur", sessionID: "ses_parent", type: "tool", tool: "task", callID: "call_cur", state: { status: "running", input: {}, metadata: { sessionId: "ses_fail_child" }, time: { start: 1 } } },
+      ]
+      const patches = []
+      const counter = { reads: 0 }
+      const client = {
+        tui: { showToast: async () => true },
+        session: {
+          get: async ({ path }) => ({ data: sessions.get(path.id) }),
+          messages: async () => {
+            counter.reads++
+            return { data: [{ parts: parts.map((part) => structuredClone(part)) }] }
+          },
+          message: async () => ({ data: { parts: parts.map((part) => structuredClone(part)) } }),
+        },
+        _client: {
+          patch: async (request) => {
+            patches.push(structuredClone(request.body))
+            const index = parts.findIndex((part) => part.id === request.body.id)
+            parts[index] = structuredClone(request.body)
+            return { data: {}, response: { ok: true, status: 200 } }
+          },
+        },
+      }
+      return { client, patches, counter, parts }
+    }
+
+    for (const outcome of [
+      { label: "failed subagent", error: "Subagent failed (task_id: ses_fail_child): This model is not available in your subscription tier" },
+      { label: "aborted task", error: "Tool execution aborted" },
+    ]) {
+      const rig = makeRig()
+      const hooks = await __testInternals.createHooks({ client: rig.client, directory: "C:/x" }, sidecar)
+      await hooks.config({})
+      const args = { subagent_type: "explore-seek", prompt: "x", description: "probe", task_id: "ses_fail_child" }
+      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "call_cur" }, { args })
+      // The host ends the call WITHOUT tool.execute.after: the terminal part
+      // is persisted from the args as the before-hook left them (execution
+      // agent name, annotated description) and announced.
+      rig.parts[1] = { ...rig.parts[1], state: { ...rig.parts[1].state, input: structuredClone(args), status: "error", error: outcome.error, time: { start: 1, end: 2 } } }
+      await hooks.event?.({ event: { type: "message.part.updated", properties: { sessionID: "ses_parent", part: structuredClone(rig.parts[1]), time: 2 } } })
+      const repaired = await settlesWithin(() => rig.patches.length > 0, 5000)
+      assert(repaired, `${outcome.label}: the stored task part is repaired after the outcome event`)
+      const stored = rig.patches.at(-1).state
+      assert(stored.status === "error" && stored.error === outcome.error, `${outcome.label}: repair keeps the terminal state and error text (got ${stored.status}: ${stored.error})`)
+      assert(stored.input.subagent_type === "explore-seek", `${outcome.label}: stored input records the variant (got ${stored.input.subagent_type})`)
+      assert(stored.metadata?.agentVariants?.alias === "explore-seek", `${outcome.label}: stored metadata carries the variant alias`)
+    }
+
+    // Success path unchanged: the after-hook still finalizes the call, and
+    // the completion event that follows it must not write a second time.
+    {
+      const rig = makeRig()
+      const hooks = await __testInternals.createHooks({ client: rig.client, directory: "C:/x" }, sidecar)
+      await hooks.config({})
+      const args = { subagent_type: "explore-seek", prompt: "x", description: "probe", task_id: "ses_fail_child" }
+      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "call_cur" }, { args })
+      rig.parts[1].state.input = structuredClone(args)
+      const output = { title: "probe (@explore-seek)", output: "SEEK-OK", metadata: {} }
+      await hooks["tool.execute.after"]({ tool: "task", sessionID: "ses_parent", callID: "call_cur", args }, output)
+      assert(output.metadata.agentVariants.alias === "explore-seek", "success: after-hook still annotates the output")
+      rig.parts[1] = { ...rig.parts[1], state: { ...rig.parts[1].state, status: "completed", title: output.title, metadata: output.metadata, output: output.output, time: { start: 1, end: 3 } } }
+      await hooks.event?.({ event: { type: "message.part.updated", properties: { sessionID: "ses_parent", part: structuredClone(rig.parts[1]), time: 3 } } })
+      const repaired = await settlesWithin(() => rig.patches.length > 0, 5000)
+      assert(repaired, "success: after-hook repair lands")
+      // A second repair would start with a history read after a 0ms tick.
+      const readsBefore = rig.counter.reads
+      const extraWork = await settlesWithin(() => rig.counter.reads > readsBefore || rig.patches.length > 1, 400)
+      assert(!extraWork, `success: the completion event after the after-hook does not repair again (${rig.patches.length} writes, ${rig.counter.reads - readsBefore} extra reads)`)
+    }
+  } finally {
+    process.env.USERPROFILE = realProfile
+    process.env.HOME = realHome
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+}
+
+await testFailedCallFinalization()
 await testCandidateAttribution()
 console.log("regression tests passed")
 process.exit(0)
