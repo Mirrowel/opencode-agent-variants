@@ -571,6 +571,11 @@ function removePendingToken(list: PendingRoute[], token: string) {
   if (index >= 0) list.splice(index, 1)
 }
 
+/** The last item of a list, which in push order is the newest. */
+function lastOf<T>(items: T[]): T | undefined {
+  return items.length > 0 ? items[items.length - 1] : undefined
+}
+
 function takePendingByCallID(list: PendingRoute[], callID: string | undefined) {
   if (!callID) return
   const index = list.findIndex((item) => item.callID === callID)
@@ -622,19 +627,14 @@ function correlateTaskRoute(
   // find the OLD part for the same child - the static registry would then
   // apply the right model while splitting the counters in two (ghost
   // never-applied warnings).
+  // Push order is the call order, so the entry pushed last is the live
+  // call. A timestamp cannot decide this: two calls can start in the same
+  // millisecond (parallel task calls often do), and a tie used to hand the
+  // credit to the older call, which then warned "never applied" for the
+  // live one. By-call insertion order follows the same chronology.
   const liveAliasRoute = aliasRoute
-    ? [...list]
-        .filter((item) => item.alias === aliasRoute.alias && item.parent === aliasRoute.parent && typeof item.createdAt === "number")
-        .reduce<PendingRoute | undefined>((newest, item) => (!newest || item.createdAt > newest.createdAt ? item : newest), undefined) ??
-      [...routesByCall.values()]
-        .filter((item) => item.alias === aliasRoute.alias && item.parent === aliasRoute.parent)
-        .reduce<RuntimeRoute | undefined>((newest, item) => {
-          const created = (item as Partial<PendingRoute>).createdAt
-          if (typeof created !== "number") return newest ?? item
-          if (!newest) return item
-          const newestCreated = (newest as Partial<PendingRoute>).createdAt
-          return created > (typeof newestCreated === "number" ? newestCreated : -1) ? item : newest
-        }, undefined)
+    ? lastOf(list.filter((item) => item.alias === aliasRoute.alias && item.parent === aliasRoute.parent)) ??
+      lastOf([...routesByCall.values()].filter((item) => item.alias === aliasRoute.alias && item.parent === aliasRoute.parent))
     : undefined
   const metadataRoute = takePendingByCallID(list, parentTaskPart?.callID)
     ?? takePendingByCallID(list, parentTaskPart?.id)

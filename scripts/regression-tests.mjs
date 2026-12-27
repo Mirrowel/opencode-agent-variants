@@ -1023,6 +1023,7 @@ testParallelBaseTaskCannotClaimVariantRoute()
 testRuntimeDependencyMetadata()
 testSelectionTierInference()
 await testLiveRepairNeverRevertsRunningParts()
+testCorrelationSameMillisecond()
 await testCorrelationV2()
 await testDisableBase()
 
@@ -1716,6 +1717,38 @@ async function testDisableBase() {
 // Correlation v2: tail-windowed parent fetches (never full-list), continuation
 // pre-registration (zero parent fetches), stale-state safety for manual or
 // automated post-call messages, and base-continuation clears.
+function testCorrelationSameMillisecond() {
+  const { correlateTaskRoute } = __testInternals
+  // Two variant calls whose hooks ran in the same millisecond (parallel
+  // calls do): the child of the SECOND call must be credited to it, not to
+  // the older call that shares its timestamp.
+  const known = new Map()
+  const byCall = new Map()
+  const list = []
+  const mk = (callID) => {
+    const route = { alias: "explore-light", parent: "explore", key: "light", targetAgent: "explore", patch: {}, callID, parentSessionID: "ses_parent", createdAt: 1700000000000 }
+    known.set(route.alias, route)
+    byCall.set(callID, route)
+    list.push(route)
+    return route
+  }
+  const first = mk("call_first")
+  const second = mk("call_second")
+  const priorPart = (child) => ({
+    id: "prt_prior",
+    callID: "call_prior_round",
+    state: { status: "running", input: { subagent_type: "explore" }, metadata: { sessionId: child, agentVariants: { alias: "explore-light" } } },
+  })
+  const { route, proof } = correlateTaskRoute(list, byCall, new Map(), known, "ses_second_child", priorPart("ses_second_child"))
+  assert(route === second, "same-millisecond calls: the later call is credited (got " + (route && route.callID) + ")")
+  assert(proof === "metadata", "the alias fallback still reports the metadata proof")
+  // Once the later call finished and left the maps, the older one is found again.
+  byCall.delete("call_second")
+  list.splice(list.indexOf(second), 1)
+  const again = correlateTaskRoute(list, byCall, new Map(), known, "ses_first_child", priorPart("ses_first_child"))
+  assert(again.route === first, "with the later call gone the remaining call is credited")
+}
+
 async function testCorrelationV2() {
   const { createHooks } = __testInternals
   const messagesCalls = []
