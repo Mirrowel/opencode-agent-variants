@@ -1,17 +1,45 @@
 import { readFileSync } from "node:fs"
 import { __testAssembleAgents, __testInternals } from "../dist/index.js"
-import { emptyConfig, inferredSelectionPreset, SELECTION_PRESETS, SidecarConfig, profileMatchesModel, resolveActiveProfile, overlayProfilePatch, profileVariantPatch, profileParentPatch, profileFieldSource, setProfileFieldIn, buildUnknownTaskIdMessage, levenshteinWithin, parentTuiMode, healSidecarBaseFlags, baseDisabledUnderDrift } from "../dist/config.js"
+import {
+  emptyConfig,
+  inferredSelectionPreset,
+  SELECTION_PRESETS,
+  SidecarConfig,
+  profileMatchesModel,
+  resolveActiveProfile,
+  overlayProfilePatch,
+  profileVariantPatch,
+  profileParentPatch,
+  profileFieldSource,
+  setProfileFieldIn,
+  buildUnknownTaskIdMessage,
+  levenshteinWithin,
+  parentTuiMode,
+  healSidecarBaseFlags,
+  baseDisabledUnderDrift,
+  applyModelPresetPatch,
+  defaultSidecarTarget,
+  diagnoseConfig,
+  loadSidecarLayers,
+  loadSidecarSource,
+  pinnedProfile,
+  resolveModel,
+  saveSidecarEdits,
+  SIDECAR_NAME,
+  writeSidecarValue,
+} from "../dist/config.js"
+import { flagWriteTarget, readAgentFlags, writeAgentFlags } from "../dist/configflags.js"
 import { currentPaletteCategory, declarePaletteCategory, reconcilePaletteCategories, __resetPaletteRegistry } from "../dist/palette-category.js"
-import { applyWizardUiSettings } from "../dist/wizard.js"
+import { applyWizardUiSettings, newWizardLayers, wizardHostOf } from "../dist/wizard.js"
 import { isAgentVariantsSpec, isConfigStudioSpec, ensureTuiRegistration } from "../dist/selfwire.js"
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, sep } from "node:path"
+import { join, sep, dirname } from "node:path"
 const path = { join, sep }
 import { pathToFileURL } from "node:url"
 import * as serverEntry from "../dist/server.js"
 import * as tuiEntry from "../dist/tui.js"
-import { assembleV2Agents, applyContextOverrides, composeVariantPatch, parentCloneId, resolveExecutionAgent, variantCloneId, v2CounterpartAlias, v2ResumeViolation } from "../dist/v2-server.js"
+import { assembleV2Agents, applyContextOverrides, composeVariantPatch, createV2ServerSetup, parentCloneId, resolveExecutionAgent, variantCloneId, v2CounterpartAlias, v2ResumeViolation } from "../dist/v2-server.js"
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
@@ -407,8 +435,7 @@ function testV2ParentDescriptionAndCollisions() {
   }
   const assembly = assembleV2Agents(editor, sidecar)
   const parent = editor.map.get("general")
-  assert(/Available variants: general-fast\./.test(parent.description ?? ""), "parent description advertises its aliases (v1 parity)")
-  assert(parent.description?.startsWith("General agent."), "parent description patch preserves the base text")
+  assert(parent.description === "General agent. Variants of this agent: general-fast. If the user explicitly asks for one of them, call that variant instead of general.", `parent description keeps its base text and names its variants as its own, got "${parent.description}"`)
   assert(!editor.map.has("av:general-fast@night") || editor.map.get("av:general-fast@night").name === "user clone", "clone id collision leaves the user agent untouched")
   assert(assembly.diagnostics.some((item) => item.level === "error" && /conflicts with an existing agent/.test(item.message)), "clone collision produces an error diagnostic")
 }
@@ -1860,6 +1887,10 @@ async function testCorrelationV2() {
 }
 await testHistoryRepairSkipsRunningParts()
 
+/** An env that keeps the test away from the developer's real config: the global folder and the home `.opencode` both live under `dir`. */
+function isolatedEnv(dir) {
+  return { XDG_CONFIG_HOME: join(dir, "xdg"), OPENCODE_TEST_HOME: join(dir, "home") }
+}
 function testSelfwire() {
   // Identity matching: npm specs AND local checkout folders.
   assert(isAgentVariantsSpec("@mirrowel/opencode-agent-variants"), "npm spec matches")
@@ -1874,11 +1905,11 @@ function testSelfwire() {
   // No registration -> no-op.
   {
     const dir = mkdtempSync(join(tmpdir(), "av-selfwire-"))
-    const globalDir = join(dir, "global")
+    const globalDir = join(dir, "xdg", "opencode")
     mkdirSync(globalDir, { recursive: true })
     try {
       writeFileSync(join(globalDir, "opencode.json"), JSON.stringify({ plugin: ["@cortexkit/other"] }), "utf8")
-      const result = ensureTuiRegistration({ env: { OPENCODE_CONFIG_DIR: globalDir } })
+      const result = ensureTuiRegistration({ env: isolatedEnv(dir) })
       if (result.status !== "not-registered") throw new Error(`expected not-registered, got ${result.status}`)
       if (existsSync(join(globalDir, "tui.json"))) throw new Error("tui.json must not be created")
     } finally {
@@ -1889,7 +1920,7 @@ function testSelfwire() {
   // Studio present anywhere -> stands down even with AV registered.
   {
     const dir = mkdtempSync(join(tmpdir(), "av-selfwire-"))
-    const globalDir = join(dir, "global")
+    const globalDir = join(dir, "xdg", "opencode")
     mkdirSync(globalDir, { recursive: true })
     try {
       writeFileSync(
@@ -1897,7 +1928,7 @@ function testSelfwire() {
         JSON.stringify({ plugin: ["@mirrowel/opencode-agent-variants", "file:///C:/somewhere/opencode-config-studio"] }),
         "utf8",
       )
-      const result = ensureTuiRegistration({ env: { OPENCODE_CONFIG_DIR: globalDir } })
+      const result = ensureTuiRegistration({ env: isolatedEnv(dir) })
       if (result.status !== "skipped-studio") throw new Error(`expected skipped-studio, got ${result.status}`)
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -1908,7 +1939,7 @@ function testSelfwire() {
   // no-op; stale/mismatched mirrors auto-correct.
   {
     const dir = mkdtempSync(join(tmpdir(), "av-selfwire-"))
-    const globalDir = join(dir, "global")
+    const globalDir = join(dir, "xdg", "opencode")
     const project = join(dir, "project", "src")
     const localRepo = join(dir, "agent-variants")
     mkdirSync(globalDir, { recursive: true })
@@ -1919,17 +1950,17 @@ function testSelfwire() {
       writeFileSync(join(globalDir, "opencode.json"), JSON.stringify({ plugin: ["@cortexkit/other", "@mirrowel/opencode-agent-variants@latest", localSpec] }), "utf8")
       writeFileSync(join(globalDir, "tui.json"), JSON.stringify({ plugin: ["@cortexkit/magic"] }), "utf8")
 
-      const first = ensureTuiRegistration({ env: { OPENCODE_CONFIG_DIR: globalDir } })
+      const first = ensureTuiRegistration({ env: isolatedEnv(dir) })
       if (first.status !== "wired" || first.spec !== localSpec) throw new Error(`local must win: ${JSON.stringify(first)}`)
       const tui = JSON.parse(readFileSync(join(globalDir, "tui.json"), "utf8"))
       if (!tui.plugin.includes(localSpec) || !tui.plugin.includes("@cortexkit/magic")) throw new Error(`wire keeps foreign entries: ${JSON.stringify(tui.plugin)}`)
 
-      const second = ensureTuiRegistration({ env: { OPENCODE_CONFIG_DIR: globalDir } })
+      const second = ensureTuiRegistration({ env: isolatedEnv(dir) })
       if (second.status !== "already-wired") throw new Error(`idempotent: ${second.status}`)
 
       // Mismatch correction: tui carries npm while server prefers local.
       writeFileSync(join(globalDir, "tui.json"), JSON.stringify({ plugin: ["@cortexkit/magic", "@mirrowel/opencode-agent-variants@dev", "@mirrowel/opencode-agent-variants@latest"] }), "utf8")
-      const third = ensureTuiRegistration({ env: { OPENCODE_CONFIG_DIR: globalDir } })
+      const third = ensureTuiRegistration({ env: isolatedEnv(dir) })
       if (third.status !== "corrected") throw new Error(`expected corrected, got ${third.status}`)
       const fixed = JSON.parse(readFileSync(join(globalDir, "tui.json"), "utf8"))
       const own = fixed.plugin.filter((entry) => isAgentVariantsSpec(entry))
@@ -1938,12 +1969,52 @@ function testSelfwire() {
       // Project-level registration mirrors to the project tui.json.
       writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugin: [localSpec] }), "utf8")
       rmSync(join(globalDir, "opencode.json"))
-      const fourth = ensureTuiRegistration({ env: { OPENCODE_CONFIG_DIR: globalDir }, directory: project, worktree: join(dir, "project") })
+      const fourth = ensureTuiRegistration({ env: isolatedEnv(dir), directory: project, worktree: join(dir, "project") })
       if (fourth.status !== "corrected" && fourth.status !== "wired") throw new Error(`project mirror failed: ${JSON.stringify(fourth)}`)
       const projectTui = JSON.parse(readFileSync(join(project, "tui.json"), "utf8"))
       if (!projectTui.plugin.includes(localSpec)) throw new Error(`project tui must carry the spec: ${JSON.stringify(projectTui)}`)
       const globalTui = JSON.parse(readFileSync(join(globalDir, "tui.json"), "utf8"))
-      if (globalTui.plugin.some((entry) => isAgentVariantsSpec(entry))) throw new Error(`stale global mirror must be pruned: ${JSON.stringify(globalTui)}`)
+        if (globalTui.plugin.some((entry) => isAgentVariantsSpec(entry))) throw new Error(`stale global mirror must be pruned: ${JSON.stringify(globalTui)}`)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // A tui file with a real syntax error is refused and left exactly as it
+  // was. (Before the guarded engine it was overwritten with a near-empty
+  // document and the result still said "wired".)
+  {
+    const dir = mkdtempSync(join(tmpdir(), "av-selfwire-"))
+    const project = join(dir, "project")
+    mkdirSync(project, { recursive: true })
+    try {
+      writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugin: ["@mirrowel/opencode-agent-variants@latest"] }), "utf8")
+      const broken = '{\n  "theme": "my-theme",\n  "plugin": ["@cortexkit/magic"]\n  "keybinds": { "leader": "ctrl+x" }\n}\n'
+      writeFileSync(join(project, "tui.json"), broken, "utf8")
+      const result = ensureTuiRegistration({ env: isolatedEnv(dir), directory: project, worktree: project })
+      if (result.status !== "failed" || !/JSONC parse errors/.test(result.error)) throw new Error(`a broken tui file must be refused: ${JSON.stringify(result)}`)
+      if (readFileSync(join(project, "tui.json"), "utf8") !== broken) throw new Error("a refused tui file must not change")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // The mirror goes into the tui file the level already has, tui.jsonc
+  // included, and touches nothing else in it.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "av-selfwire-"))
+    const project = join(dir, "project")
+    mkdirSync(project, { recursive: true })
+    try {
+      writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugin: ["@mirrowel/opencode-agent-variants@latest"] }), "utf8")
+      writeFileSync(join(project, "tui.jsonc"), '{\n  // my terminal setup\n  "theme": "my-theme",\n  "plugin": ["@cortexkit/magic",]\n}\n', "utf8")
+      const result = ensureTuiRegistration({ env: isolatedEnv(dir), directory: project, worktree: project })
+      if (result.status !== "wired" || !result.target.endsWith("tui.jsonc")) throw new Error(`expected wired into tui.jsonc: ${JSON.stringify(result)}`)
+      const after = readFileSync(join(project, "tui.jsonc"), "utf8")
+      if (!after.includes("// my terminal setup") || !after.includes('"my-theme"') || !after.includes("@cortexkit/magic") || !after.includes("opencode-agent-variants@latest")) {
+        throw new Error(`tui.jsonc lost content: ${after}`)
+      }
+      if (existsSync(join(project, "tui.json"))) throw new Error("no tui.json is created next to an existing tui.jsonc")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -2359,5 +2430,355 @@ async function testFailedCallFinalization() {
 
 await testFailedCallFinalization()
 await testCandidateAttribution()
+
+// ---------------------------------------------------------------------------
+// Layered sidecar: the file is read wherever OpenCode reads its own config
+// ---------------------------------------------------------------------------
+
+function putLayerFile(file, data) {
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, typeof data === "string" ? data : JSON.stringify(data, null, 2))
+}
+
+function testLayeredSidecarConfig() {
+  const dir = mkdtempSync(join(tmpdir(), "av-layers-"))
+  try {
+    const env = { XDG_CONFIG_HOME: join(dir, "xdg"), OPENCODE_TEST_HOME: join(dir, "home") }
+    const repo = join(dir, "repo")
+    const web = join(dir, "repo", "packages", "web")
+    const ctx = { directory: web, worktree: repo, env }
+    const globalFile = join(dir, "xdg", "opencode", SIDECAR_NAME)
+    const rootFile = join(dir, "repo", SIDECAR_NAME)
+    const webDot = join(web, ".opencode", SIDECAR_NAME)
+    putLayerFile(globalFile, {
+      agents: {
+        explore: {
+          parent: { prompt_append: "global guidance" },
+          variants: { light: { model: "prov/g-light", options: { a: 1, b: 2 } }, heavy: { model: "prov/heavy" } },
+        },
+      },
+      profiles: {
+        night: { match: { model: "prov/g-light", variant: ["low", "high"] } },
+        off: { match: { model: "prov/g-light" }, disable: true },
+      },
+      models: { fast: { model: "prov/flash" }, slow: { model: "prov/slow", disable: true } },
+      taskValidation: { typoDistance: 5, suggestLimit: 20 },
+    })
+    putLayerFile(rootFile, { agents: { explore: { variants: { light: { temperature: 0.2 } } } } })
+    putLayerFile(webDot, '{\n  // project overrides\n  "agents": { "explore": { "variants": { "light": { "model": "prov/web-light", "options": { "b": 9 } } } } }\n}\n')
+
+    const source = loadSidecarSource(ctx, "v1")
+    assert(source.diagnostics.length === 0, `no diagnostics: ${JSON.stringify(source.diagnostics)}`)
+    assert(source.loaded.map((layer) => layer.path).join("|") === [globalFile, rootFile, webDot].join("|"), `layer order (global, root files, .opencode closer-wins): ${source.loaded.map((layer) => layer.path)}`)
+    const light = source.config.agents.explore.variants.light
+    assert(light.model === "prov/web-light", "the closer file wins for a field it sets")
+    assert(light.temperature === 0.2, "a field only a lower layer sets is inherited")
+    assert(JSON.stringify(light.options) === JSON.stringify({ b: 9 }), `options are replaced whole: ${JSON.stringify(light.options)}`)
+    assert(source.config.agents.explore.parent.prompt_append === "global guidance", "parent fields inherit from the global file")
+    assert(source.config.agents.explore.variants.heavy.model === "prov/heavy", "entries a layer does not mention stay")
+    assert(source.config.taskValidation.typoDistance === 5 && source.config.taskValidation.suggestLimit === 20, "a settings block the project does not set comes from the global file")
+    assert(defaultSidecarTarget(source).path === webDot, "the project's closest file is the default save target")
+
+    // A switched-off profile never activates; a switched-off preset stops resolving.
+    const primary = { providerID: "prov", modelID: "g-light", variant: "low" }
+    assert(resolveActiveProfile(source.config, primary)?.name === "night", "an enabled profile still matches")
+    assert(resolveActiveProfile(source.config, { ...primary, variant: "max" }) === undefined, "the match list is replaced, not extended, and a disabled profile never matches")
+    const pinned = emptyConfig()
+    pinned.routing.activeProfile = "off"
+    pinned.profiles.off = { match: { model: "prov/g-light" }, disable: true }
+    assert(pinnedProfile(pinned) === undefined && resolveActiveProfile(pinned, primary) === undefined, "a pin to a disabled profile activates nothing")
+    assert(resolveModel("fast", source.config) === "prov/flash", "an enabled preset resolves")
+    assert(resolveModel("slow", source.config) === "slow", "a disabled preset resolves to its own name")
+    assert(applyModelPresetPatch({ model: "slow" }, source.config).model === "slow", "a disabled preset spreads no fields")
+    const diagnostics = diagnoseConfig(source.config, { agents: ["explore"], providers: {}, pluginEntries: ["@mirrowel/opencode-agent-variants"] })
+    assert(diagnostics.some((item) => /Profile "off" is disabled/.test(item.message)), "diagnostics name the disabled profile")
+    assert(diagnostics.some((item) => /Model preset "slow" is disabled/.test(item.message)), "diagnostics name the disabled preset")
+
+    // A whole settings block: the project sets one value, the other falls back to the default, not to the global value.
+    putLayerFile(webDot, { taskValidation: { typoDistance: 1 } })
+    assert(JSON.stringify(loadSidecarLayers(ctx, "v1").taskValidation) === JSON.stringify({ typoDistance: 1, suggestLimit: 10 }), "touching a settings block makes the file own the whole block")
+
+    // A bad layer is left out with a diagnostic naming it; the rest still loads.
+    putLayerFile(rootFile, "{ not json")
+    const withBad = loadSidecarSource(ctx, "v1")
+    assert(withBad.loaded.length === 2, "a broken file is skipped")
+    assert(withBad.diagnostics.some((item) => item.level === "error" && item.message.includes(rootFile)), `the diagnostic names the broken file: ${JSON.stringify(withBad.diagnostics)}`)
+    putLayerFile(rootFile, { agents: { explore: { parent: { temperature: "hot" } } } })
+    const withInvalid = loadSidecarSource(ctx, "v1")
+    assert(withInvalid.loaded.length === 2 && withInvalid.diagnostics.some((item) => item.message.includes("invalid")), "a file that fails validation is skipped with a diagnostic")
+
+    // v2 host: OPENCODE_CONFIG_DIR is the global folder and there is no home layer.
+    const v2 = loadSidecarSource({ ...ctx, env: { ...env, OPENCODE_CONFIG_DIR: join(dir, "cfg") } }, "v2")
+    assert(v2.layers[0].path === join(dir, "cfg", SIDECAR_NAME) && !v2.layers.some((layer) => layer.kind === "home"), "v2: OPENCODE_CONFIG_DIR replaces the global folder, no ~/.opencode layer")
+
+    // The wizard's default level follows the same rule and the host's lookup.
+    const api = { state: { path: { directory: web, worktree: repo } } }
+    assert(wizardHostOf(api) === "v1" && wizardHostOf({ ...api, hostVersion: 2 }) === "v2", "the wizard reads the host version")
+    assert(newWizardLayers(api, loadSidecarLayers(ctx, "v1")).target.path === webDot, "the wizard saves into the project's own file")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function testLayeredSidecarSave() {
+  const dir = mkdtempSync(join(tmpdir(), "av-layers-save-"))
+  try {
+    const env = { XDG_CONFIG_HOME: join(dir, "xdg"), OPENCODE_TEST_HOME: join(dir, "home") }
+    const repo = join(dir, "repo")
+    const ctx = { directory: repo, worktree: repo, env }
+    const globalFile = join(dir, "xdg", "opencode", SIDECAR_NAME)
+    const projectFile = join(repo, ".opencode", SIDECAR_NAME)
+    putLayerFile(globalFile, {
+      taskValidation: { typoDistance: 5, suggestLimit: 20 },
+      agents: {
+        explore: {
+          parent: { prompt_append: "global guidance", options: { effort: "high", thinking: true } },
+          variants: {
+            light: { model: "prov/g-light" },
+            heavy: { model: "prov/heavy" },
+          },
+        },
+      },
+    })
+    const reload = () => {
+      const source = loadSidecarSource(ctx, "v1")
+      return { source, target: source.layers.find((layer) => layer.path === projectFile) }
+    }
+    const save = (target, edit) => {
+      const { source } = reload()
+      const edited = source.config
+      edit(edited)
+      return { report: saveSidecarEdits({ source, target, baseline: reload().source.config, edited }), edited }
+    }
+    const readProject = () => JSON.parse(readFileSync(projectFile, "utf8").replace(/^\s*\/\/.*$/gm, ""))
+
+    // 1) One field changed: the project file is created with exactly that field.
+    {
+      const { source } = reload()
+      const { report } = save(source.layers.find((layer) => layer.path === projectFile), (config) => {
+        config.agents.explore.variants.light.model = "prov/web-light"
+      })
+      assert(report.changed && report.created && report.skipped.length === 0, `created: ${JSON.stringify(report)}`)
+      assert(JSON.stringify(readProject()) === JSON.stringify({ agents: { explore: { variants: { light: { model: "prov/web-light" } } } } }), `only the changed field is written: ${JSON.stringify(readProject())}`)
+      const after = loadSidecarLayers(ctx, "v1")
+      assert(after.agents.explore.variants.light.model === "prov/web-light" && after.agents.explore.variants.heavy.model === "prov/heavy", "the project override applies and everything else is inherited")
+    }
+
+    // 2) Touching a whole-key block writes the whole block as it is on screen.
+    {
+      const { report } = save(reload().target, (config) => {
+        config.taskValidation.typoDistance = 1
+      })
+      assert(report.changed, "settings change saved")
+      assert(JSON.stringify(readProject().taskValidation) === JSON.stringify({ typoDistance: 1, suggestLimit: 20 }), `the whole block lands with its on-screen values: ${JSON.stringify(readProject().taskValidation)}`)
+      assert(loadSidecarLayers(ctx, "v1").taskValidation.suggestLimit === 20, "the global value survives because the block was written whole")
+    }
+    {
+      const { report } = save(reload().target, (config) => {
+        config.agents.explore.parent.options = { ...config.agents.explore.parent.options, effort: "max" }
+      })
+      const written = readProject().agents.explore.parent.options
+      assert(report.changed && JSON.stringify(written) === JSON.stringify({ effort: "max", thinking: true }), `options are written whole: ${JSON.stringify(written)}`)
+    }
+
+    // 3) Deleting an entry a lower layer defines switches it off instead.
+    {
+      const { report } = save(reload().target, (config) => {
+        delete config.agents.explore.variants.heavy
+      })
+      assert(report.skipped.length === 0, `a variant deletion is never skipped: ${JSON.stringify(report)}`)
+      assert(readProject().agents.explore.variants.heavy?.disable === true, `the inherited variant is switched off in the project: ${JSON.stringify(readProject())}`)
+      assert(loadSidecarLayers(ctx, "v1").agents.explore.variants.heavy.disable === true, "the merged config shows it switched off")
+    }
+
+    // 4) An entry only the project defines is really deleted.
+    {
+      save(reload().target, (config) => {
+        config.agents.explore.variants.review = { model: "prov/review" }
+      })
+      assert(readProject().agents.explore.variants.review?.model === "prov/review", "the project's own variant is written")
+      save(reload().target, (config) => {
+        delete config.agents.explore.variants.review
+      })
+      assert(readProject().agents.explore.variants.review === undefined, "the project's own variant is deleted for real")
+    }
+
+    // 5) Removing an inherited plain field cannot be written; it is reported, not silently dropped.
+    {
+      const { report } = save(reload().target, (config) => {
+        delete config.agents.explore.parent.prompt_append
+      })
+      assert(report.skipped.length === 1 && report.skipped[0].path.join(".") === "agents.explore.parent.prompt_append", `reported as not written: ${JSON.stringify(report.skipped)}`)
+      assert(readProject().agents.explore.parent?.prompt_append === undefined, "nothing was written for it")
+    }
+
+    // 6) The project file keeps its comments and gets a rolling .bak; the global file uses the journal.
+    {
+      putLayerFile(projectFile, '{\n  // keep me\n  "agents": { "explore": { "variants": { "light": { "model": "prov/old" } } } }\n}\n')
+      const { report } = save(reload().target, (config) => {
+        config.agents.explore.variants.light.model = "prov/new"
+      })
+      assert(report.changed, "project save over an existing file")
+      const text = readFileSync(projectFile, "utf8")
+      assert(text.includes("// keep me") && text.includes('"prov/new"'), `comments survive the save: ${text}`)
+      assert(existsSync(`${projectFile}.bak`) && readFileSync(`${projectFile}.bak`, "utf8").includes('"prov/old"'), "a rolling .bak holds the previous project file")
+
+      const { source } = reload()
+      const edited = structuredClone(source.config)
+      edited.debug = true
+      const globalReport = saveSidecarEdits({ source, target: source.layers[0], baseline: source.config, edited })
+      assert(globalReport.changed && JSON.parse(readFileSync(globalFile, "utf8")).debug === true, "the global target receives its change")
+      assert(JSON.parse(readFileSync(globalFile, "utf8")).agents.explore.variants.light.model === "prov/g-light", "the global file keeps its own values, not the project's")
+    }
+
+    // 7) One value goes to the file that defines its parent.
+    {
+      const { source } = reload()
+      const error = writeSidecarValue(source, ["agents", "explore"], ["agents", "explore", "disable_base"], true)
+      assert(error === undefined, `writeSidecarValue: ${error}`)
+      assert(readProject().agents.explore.disable_base === true, "the value lands in the project file, which defines explore")
+      assert(JSON.parse(readFileSync(globalFile, "utf8")).agents.explore.disable_base === undefined, "the global file is untouched")
+    }
+
+    // 8) Nothing changed: nothing written.
+    {
+      const { source, target } = reload()
+      const report = saveSidecarEdits({ source, target, baseline: source.config, edited: source.config })
+      assert(!report.changed && !report.created, "an unchanged config writes nothing")
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function testLayeredAgentFlags() {
+  const dir = mkdtempSync(join(tmpdir(), "av-flags-"))
+  try {
+    const env = { XDG_CONFIG_HOME: join(dir, "xdg"), OPENCODE_TEST_HOME: join(dir, "home") }
+    const repo = join(dir, "repo")
+    const web = join(dir, "repo", "packages", "web")
+    const ctx = { directory: web, worktree: repo, env }
+    const globalJsonc = join(dir, "xdg", "opencode", "opencode.jsonc")
+    const globalJson = join(dir, "xdg", "opencode", "opencode.json")
+    const projectFile = join(web, ".opencode", "opencode.jsonc")
+    putLayerFile(globalJsonc, { $schema: "https://opencode.ai/config.json" })
+    putLayerFile(globalJson, { agent: { scout: { hidden: true } } })
+    putLayerFile(projectFile, '{\n  // project agents\n  "agent": { "general": { "hidden": true }, "explore": { "description": "project explore" }, "scout": { "description": "project scout" } }\n}\n')
+
+    const readProject = () => JSON.parse(readFileSync(projectFile, "utf8").replace(/^\s*\/\/.*$/gm, ""))
+    // Read across every layer: a flag in the second global file, a flag set only by the project.
+    assert(readAgentFlags("scout", ctx).hidden === true, "a flag in opencode.json counts even when opencode.jsonc exists")
+    assert(readAgentFlags("general", ctx).hidden === true && readAgentFlags("general", ctx).disable === undefined, "a project-level hide is visible")
+    assert(JSON.stringify(readAgentFlags("plan", ctx)) === JSON.stringify({ hidden: undefined, disable: undefined }), "an agent nobody flags has no flags")
+
+    // Write into the layer that defines the agent.
+    assert(flagWriteTarget("explore", ctx) === projectFile && flagWriteTarget("plan", ctx) === globalJsonc, "the defining layer, else the first global file")
+    assert(writeAgentFlags("explore", { hidden: true }, ctx) === undefined, "hide a project-defined agent")
+    const project = readProject()
+    assert(project.agent.explore.hidden === true && project.agent.general.hidden === true, `written into the project file: ${JSON.stringify(project)}`)
+    assert(readFileSync(projectFile, "utf8").includes("// project agents"), "the project file keeps its comment")
+
+    // Unsetting: nothing lower sets the flag, so the key goes away here.
+    assert(writeAgentFlags("general", { hidden: false }, ctx) === undefined, "unhide")
+    assert(readProject().agent.general?.hidden === undefined, "the key is deleted when no lower layer sets it")
+
+    // Unsetting while a lower layer sets it: the project, which defines the
+    // agent, gets an explicit false so the global true cannot resurface.
+    assert(writeAgentFlags("scout", { hidden: false }, { ...ctx, directory: web }) === undefined, "unhide scout")
+    const layered = readProject()
+    assert(layered.agent.scout.hidden === false, `an explicit false shadows the global true: ${JSON.stringify(layered)}`)
+    assert(readAgentFlags("scout", ctx).hidden === false, "the effective flag is now false")
+    assert(JSON.parse(readFileSync(globalJson, "utf8")).agent.scout.hidden === true, "the global file is untouched")
+
+    // Unsetting an agent only the global file defines edits the global file itself.
+    putLayerFile(globalJson, { agent: { scout: { hidden: true }, plan: { hidden: true } } })
+    assert(writeAgentFlags("plan", { hidden: false }, ctx) === undefined, "unhide plan")
+    const globalAfter = JSON.parse(readFileSync(globalJson, "utf8"))
+    assert(globalAfter.agent.plan === undefined && globalAfter.agent.scout.hidden === true, `the key is removed where it was set, and an entry left empty goes away: ${JSON.stringify(globalAfter)}`)
+    assert(readAgentFlags("plan", ctx).hidden === undefined, "plan is not hidden anymore")
+
+    // v2 spelling.
+    putLayerFile(join(web, ".opencode", "opencode.json"), { agents: { general: { hidden: true, disabled: true } } })
+    assert(JSON.stringify(readAgentFlags("general", ctx, "v2")) === JSON.stringify({ hidden: true, disable: true }), "v2 reads agents.<id>.hidden / disabled")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function testLayeredSidecarHooks() {
+  const { createHooks } = __testInternals
+  const dir = mkdtempSync(join(tmpdir(), "av-layers-hooks-"))
+  const saved = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, OPENCODE_TEST_HOME: process.env.OPENCODE_TEST_HOME }
+  try {
+    process.env.XDG_CONFIG_HOME = join(dir, "xdg")
+    process.env.OPENCODE_TEST_HOME = join(dir, "home")
+    const repo = join(dir, "repo")
+    const projectFile = join(repo, ".opencode", SIDECAR_NAME)
+    putLayerFile(join(dir, "xdg", "opencode", SIDECAR_NAME), {
+      agents: { explore: { parent: {}, variants: { light: { model: "opencode/g-light", variant: "xhigh" } } } },
+    })
+    putLayerFile(projectFile, { agents: { explore: { variants: { light: { model: "prov/project-light", variant: "low" } } } } })
+    const sessions = new Map([
+      ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
+      ["ses_child", { id: "ses_child", parentID: "ses_parent" }],
+    ])
+    const fakeClient = {
+      tui: { showToast: async () => true },
+      session: {
+        get: async ({ path }) => ({ data: sessions.get(path.id) }),
+        messages: async () => ({ data: [{ parts: [] }] }),
+      },
+    }
+    const input = { client: fakeClient, directory: repo, worktree: repo }
+    const hooks = await createHooks(input, loadSidecarLayers({ directory: repo, worktree: repo }, "v1"))
+    await hooks.config({ agent: { explore: {} } })
+
+    const run = async (callID) => {
+      await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID }, { args: { subagent_type: "explore-light", prompt: "x", description: "d", sessionID: "ses_child" } })
+      const out = { message: { model: { providerID: "closedrouter", modelID: "glm-5.3" } }, parts: [] }
+      await hooks["chat.message"]({ sessionID: "ses_child", agent: "explore" }, out)
+      await hooks["tool.execute.after"]({ tool: "task", sessionID: "ses_parent", callID }, { title: "t", output: "ok" })
+      return out.message.model
+    }
+    const first = await run("call_project")
+    assert(first.providerID === "prov" && first.modelID === "project-light" && first.variant === "low", `the project layer's model is applied: ${JSON.stringify(first)}`)
+
+    // Hot reload: a later edit to the project file applies on the next call without a restart.
+    putLayerFile(projectFile, { agents: { explore: { variants: { light: { model: "prov/project-light-2", variant: "low" } } } } })
+    const second = await run("call_project_2")
+    assert(second.modelID === "project-light-2", `a project file edit applies live: ${JSON.stringify(second)}`)
+
+    // v2 server: the setup reads the project layer for its location.
+    const editor = stubV2Editor({
+      explore: { id: "explore", name: "explore", request: { settings: {}, headers: {}, body: {} }, mode: "subagent", hidden: false, permissions: [] },
+    })
+    const context = {
+      location: { directory: repo },
+      agent: {
+        transform: async (fn) => {
+          await fn(editor)
+          return { dispose() {} }
+        },
+        reload: () => undefined,
+      },
+      tool: { hook: async () => ({ dispose() {} }) },
+      session: { hook: async () => ({ dispose() {} }), get: async () => undefined },
+    }
+    const dispose = await createV2ServerSetup()(context)
+    assert(editor.map.get("explore-light")?.model?.id === "project-light-2", `v2 registers the variant with the project layer's model: ${JSON.stringify(editor.map.get("explore-light")?.model)}`)
+    dispose()
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+testLayeredSidecarConfig()
+testLayeredSidecarSave()
+testLayeredAgentFlags()
+await testLayeredSidecarHooks()
 console.log("regression tests passed")
 process.exit(0)

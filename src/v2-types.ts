@@ -104,6 +104,8 @@ export type V2PluginContext = {
     get(input: { sessionID: string }): Promise<unknown>
   }
   app?: { name?: string; version?: string; channel?: string }
+  /** The folder this plugin instance serves (v2's promise context carries `location`). */
+  location?: { directory?: string }
 }
 
 export type V2ServerSetup = (context: V2PluginContext) => Promise<(() => void) | void> | (() => void) | void

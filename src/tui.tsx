@@ -10,7 +10,7 @@
  */
 
 import type { TuiPlugin } from "@opencode-ai/plugin/tui"
-import { defaultSidecarPath, loadSidecar } from "./config.js"
+import { safeLoadSidecarLayers } from "./config.js"
 import { createV2TuiSetup } from "./v2-tui.js"
 import { applyWizardUiSettings, mainMenu, newWizardSettings } from "./wizard.js"
 import { currentPaletteCategory, declarePaletteCategory, schedulePaletteReconcile } from "./palette-category.js"
@@ -51,7 +51,8 @@ function registerConfigureCommand(api: import("@opencode-ai/plugin/tui").TuiPlug
 
 const tui: TuiPlugin = async (api) => {
   const unregister = registerConfigureCommand(api, async () => {
-    const config = loadSidecar(defaultSidecarPath())
+    // Every sidecar layer for the opened folder: the global file, then the project's own.
+    const config = safeLoadSidecarLayers({ directory: api.state.path?.directory, worktree: api.state.path?.worktree }, "v1")
     applyWizardUiSettings(api, config)
     await mainMenu(api, config, newWizardSettings(true))
   })

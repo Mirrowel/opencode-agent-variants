@@ -14,6 +14,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import type { TuiDialogSelectOption, TuiHostApi as TuiPluginApi } from "./tui-host.js"
 import type { ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
@@ -22,6 +23,7 @@ import {
   BUILTIN_AGENT_DESCRIPTIONS,
   backupJournalPath,
   createFullBackup,
+  defaultSidecarTarget,
   deleteAllFullBackups,
   deleteFullBackup,
   debugLogPath,
@@ -38,6 +40,8 @@ import {
   isSubagentCapableMode,
   loadBackupJournal,
   loadSidecar,
+  loadSidecarLayers,
+  loadSidecarSource,
   PARENT_MODE_LABELS,
   parentTuiMode,
   patchHasValue,
@@ -45,8 +49,10 @@ import {
   reconstructPatchBackup,
   renderTemplate,
   saveSidecar,
+  saveSidecarEdits,
   saveBackupJournal,
   SELECTION_PRESETS,
+  SIDECAR_NAME,
   templateContext,
   variantName,
   type AgentMode,
@@ -55,6 +61,8 @@ import {
   type FullBackupEntry,
   type ParentTuiMode,
   type SidecarConfig,
+  type SidecarSaveReport,
+  type SidecarSource,
   type VariantConfig,
   type ProfilePatch,
   type Profile,
@@ -65,6 +73,7 @@ import {
   profileVariantPatch,
   setProfileFieldIn,
 } from "./config.js"
+import { layerDefining, sameDir, type FileLayer, type HostGeneration, type LayerContext, type Pointer } from "./config-layers.js"
 import { readAgentFlags, writeAgentFlags } from "./configflags.js"
 
 // Types for sidecar entries.
@@ -106,10 +115,19 @@ type BackupListChoice =
   | { action: "select"; item: BackupListItem }
   | { action: "delete"; item: BackupListItem }
 
+/** Where the sidecar comes from and which file saves go to (see newWizardLayers). */
+export type WizardLayers = {
+  source: SidecarSource
+  target: FileLayer
+  /** The combined config as last loaded or saved; saves write the difference since then. */
+  baseline: SidecarConfig
+}
+
 export type WizardSettings = {
   subagentCapableOnly: boolean
   hotChanges: boolean
   restartReasons: string[]
+  layers?: WizardLayers
 }
 
 /** Host integration seam: lets an embedding app intercept Save & exit. */
@@ -124,6 +142,22 @@ export type WizardHost = {
 
 export function newWizardSettings(subagentCapableOnly = true): WizardSettings {
   return { subagentCapableOnly, hotChanges: false, restartReasons: [] }
+}
+
+/** v2 hosts spell OpenCode's agent flags differently and keep config in a different set of folders; the v2 TUI adapter sets `hostVersion: 2`. */
+export function wizardHostOf(api: TuiPluginApi): HostGeneration {
+  return api.hostVersion === 2 ? "v2" : "v1"
+}
+
+/** The folder the wizard runs in, as OpenCode reports it. */
+export function wizardLayerContext(api: TuiPluginApi): LayerContext {
+  return { directory: api.state.path?.directory || process.cwd(), worktree: api.state.path?.worktree || undefined }
+}
+
+/** Reads every sidecar layer for the wizard's folder. Saves go to the project's own file when it has one, else the global file. */
+export function newWizardLayers(api: TuiPluginApi, config: SidecarConfig): WizardLayers {
+  const source = loadSidecarSource(wizardLayerContext(api), wizardHostOf(api))
+  return { source, target: defaultSidecarTarget(source), baseline: structuredClone(config) }
 }
 type DialogSize = "medium" | "large" | "xlarge"
 type DialogHeight = "compact" | "normal" | "tall" | "max"
@@ -2041,7 +2075,7 @@ export async function parentModePicker(
   },
 ): Promise<SidecarConfig> {
   const entry = config.agents[agent] as AgentEntry | undefined
-  const flags = opts?.currentFlags ?? readAgentFlags(agent)
+  const flags = opts?.currentFlags ?? readAgentFlags(agent, wizardLayerContext(api), wizardHostOf(api))
   const current = parentTuiMode({ hidden: flags.hidden, disable: flags.disable, entry })
   const enabledVariants = Object.entries(entry?.variants ?? {}).filter(([, variant]) => (variant as VariantConfig).disable !== true)
 
@@ -2110,9 +2144,9 @@ export async function parentModePicker(
 
   const writeError = opts?.writeConfigFlags
     ? await opts.writeConfigFlags(agent, configFlags)
-    : writeAgentFlags(agent, configFlags)
+    : writeAgentFlags(agent, configFlags, wizardLayerContext(api), wizardHostOf(api))
   if (writeError) {
-    await showAlert(api.ui, { title: "Config write failed", message: `Could not write the ${agent} flags to the global config: ${writeError}. The sidecar part was not changed.` })
+    await showAlert(api.ui, { title: "Config write failed", message: `Could not write the ${agent} flags to the config file that defines it: ${writeError}. The sidecar part was not changed.` })
     return config
   }
 
@@ -2150,7 +2184,7 @@ async function toggleDisable(api: TuiPluginApi, config: SidecarConfig, settings:
 
   for (const [agent, raw] of agentEntries(config)) {
     const entry = raw as AgentEntry
-    const flags = readAgentFlags(agent)
+    const flags = readAgentFlags(agent, wizardLayerContext(api), wizardHostOf(api))
     const mode = parentTuiMode({ hidden: flags.hidden, disable: flags.disable, entry })
     const enabledVariantCount = Object.values(entry.variants).filter((variant) => (variant as VariantConfig).disable !== true).length
     items.push({
@@ -2260,7 +2294,7 @@ async function deleteVariant(api: TuiPluginApi, config: SidecarConfig, settings:
   return next
 }
 
-async function previewConfig(api: TuiPluginApi, config: SidecarConfig): Promise<void> {
+async function previewConfig(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings): Promise<void> {
   const lines: string[] = []
   lines.push("=".repeat(50))
   lines.push("  Agent Variants Configuration Preview")
@@ -2316,21 +2350,22 @@ async function previewConfig(api: TuiPluginApi, config: SidecarConfig): Promise<
   }
 
   lines.push("")
-  lines.push(`  File: ${defaultSidecarPath()}`)
+  if (settings.layers) {
+    lines.push(`  Config level: ${levelName(settings.layers.target)} (saves go to ${settings.layers.target.path})`)
+    lines.push("  Files read, lowest priority first:")
+    for (const layer of settings.layers.source.loaded) lines.push(`    ${layer.path}`)
+  } else {
+    lines.push(`  File: ${defaultSidecarPath()}`)
+  }
   lines.push("=".repeat(50))
 
   await showInfo(api, { title: "Configuration Preview", message: lines.join("\n") })
 }
 
-async function toggleDebug(api: TuiPluginApi, config: SidecarConfig): Promise<SidecarConfig> {
+async function toggleDebug(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings): Promise<SidecarConfig> {
   const next = structuredClone(config)
   next.debug = !next.debug
-  try {
-    saveSidecar(next, defaultSidecarPath(), { backup: false })
-  } catch (err) {
-    await showAlert(api.ui, { title: "Save failed", message: String(err instanceof Error ? err.message : err) })
-    return config
-  }
+  if (!(await persistEdits(api, settings, next))) return config
   api.ui.toast({
     variant: "info",
     title: `Debug mode ${next.debug ? "enabled" : "disabled"}`,
@@ -2341,15 +2376,10 @@ async function toggleDebug(api: TuiPluginApi, config: SidecarConfig): Promise<Si
   return next
 }
 
-async function togglePromptMarkers(api: TuiPluginApi, config: SidecarConfig): Promise<SidecarConfig> {
+async function togglePromptMarkers(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings): Promise<SidecarConfig> {
   const next = structuredClone(config)
   next.routing = { ...next.routing, prompt_markers: !next.routing.prompt_markers }
-  try {
-    saveSidecar(next, defaultSidecarPath(), { backup: false })
-  } catch (err) {
-    await showAlert(api.ui, { title: "Save failed", message: String(err instanceof Error ? err.message : err) })
-    return config
-  }
+  if (!(await persistEdits(api, settings, next))) return config
   api.ui.toast({
     variant: next.routing.prompt_markers ? "warning" : "success",
     title: `Prompt route markers ${next.routing.prompt_markers ? "enabled" : "disabled"}`,
@@ -2360,16 +2390,13 @@ async function togglePromptMarkers(api: TuiPluginApi, config: SidecarConfig): Pr
   return next
 }
 
-async function updateUiSettings(api: TuiPluginApi, config: SidecarConfig, ui: Partial<SidecarConfig["ui"]>): Promise<SidecarConfig> {
+async function updateUiSettings(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings, ui: Partial<SidecarConfig["ui"]>): Promise<SidecarConfig> {
   const next = structuredClone(config)
   next.ui = { ...next.ui, ...ui }
   setWizardDialogSize(api, next.ui.width)
   setWizardDialogHeight(api, next.ui.height)
   setWizardDialogHeightPercent(api, effectiveUiHeightPercent(next.ui))
-  try {
-    saveSidecar(next, defaultSidecarPath(), { backup: false })
-  } catch (err) {
-    await showAlert(api.ui, { title: "Save failed", message: String(err instanceof Error ? err.message : err) })
+  if (!(await persistEdits(api, settings, next))) {
     setWizardDialogSize(api, config.ui.width)
     setWizardDialogHeight(api, config.ui.height)
     setWizardDialogHeightPercent(api, effectiveUiHeightPercent(config.ui))
@@ -2383,7 +2410,7 @@ async function updateUiSettings(api: TuiPluginApi, config: SidecarConfig, ui: Pa
   return next
 }
 
-async function runDiagnostics(api: TuiPluginApi, config: SidecarConfig): Promise<void> {
+async function runDiagnostics(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings): Promise<void> {
   const generatedAliases = generatedAliasSet(config)
   const diagnostics = diagnoseConfig(config, {
     agents: agentsFromState(api).filter((agent) => !generatedAliases.has(agent)),
@@ -2391,13 +2418,20 @@ async function runDiagnostics(api: TuiPluginApi, config: SidecarConfig): Promise
     pluginEntries: api.state.config.plugin as unknown[] | undefined,
     agentModes: agentModes(api),
   })
-  const errors = diagnostics.filter((item) => item.level === "error").length
+  const errors = diagnostics.filter((item) => item.level === "error").length + (settings.layers?.source.diagnostics.filter((item) => item.level === "error").length ?? 0)
   const warnings = diagnostics.filter((item) => item.level === "warning").length
   const infos = diagnostics.filter((item) => item.level === "info").length
   const lines = [
     "Agent Variants Diagnostics",
     "=".repeat(50),
-    `Sidecar: ${defaultSidecarPath()}`,
+    ...(settings.layers
+      ? [
+          `Config level: ${levelName(settings.layers.target)} - saves go to ${settings.layers.target.path}`,
+          "Sidecar files read, lowest priority first:",
+          ...settings.layers.source.loaded.map((layer) => `  ${layer.path}`),
+          ...(settings.layers.source.diagnostics.map((item) => `${item.level.toUpperCase()}: ${item.message}`)),
+        ]
+      : [`Sidecar: ${defaultSidecarPath()}`]),
     `Agents configured: ${Object.keys(config.agents).length}`,
     `Variants configured: ${variantCount(config)}`,
     `Debug mode: ${config.debug ? "enabled" : "disabled"}`,
@@ -2579,33 +2613,133 @@ async function showWizardInfo(api: TuiPluginApi): Promise<void> {
   })
 }
 
-async function saveConfig(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings): Promise<void> {
+function levelName(layer: FileLayer | undefined): string {
+  if (!layer || layer.kind === "global") return "Global"
+  if (layer.kind === "opencode-dir") return "Project (.opencode)"
+  if (layer.kind === "project") return "Project"
+  if (layer.kind === "home") return "~/.opencode"
+  if (layer.kind === "config-dir") return "$OPENCODE_CONFIG_DIR"
+  return layer.label
+}
+
+function describePointer(pointer: Pointer): string {
+  return pointer.join(".")
+}
+
+/** Which file each agent, profile and preset comes from: the highest layer that defines it. */
+function layerSourcesText(layers: WizardLayers): string {
+  const raws = layers.source.loaded.map((layer) => layer.raw)
+  const line = (label: string, names: string[], table: string) => names.map((name) => {
+    const index = layerDefining(raws, [table, name])
+    return `  ${label} ${name}: ${index < 0 ? "(default)" : layers.source.loaded[index]?.path ?? "?"}`
+  })
+  const agents = Object.keys(layers.baseline.agents)
+  const profiles = Object.keys(layers.baseline.profiles)
+  const presets = Object.keys(layers.baseline.models)
+  return [
+    "Where things come from (highest layer wins):",
+    ...line("agent", agents, "agents"),
+    ...line("profile", profiles, "profiles"),
+    ...line("preset", presets, "models"),
+    "",
+    "Files read, lowest priority first:",
+    ...layers.source.loaded.map((layer, index) => `  ${index + 1}. ${layer.path}`),
+    `Saves go to: ${layers.target.path}`,
+  ].join("\n")
+}
+
+/** Lets the user pick which file saves go to. The config on screen stays every layer combined. */
+async function levelPicker(api: TuiPluginApi, settings: WizardSettings): Promise<void> {
+  const layers = settings.layers
+  if (!layers) return
+  const directory = wizardLayerContext(api).directory
+  const nearest = (layer: FileLayer) => sameDir(dirname(layer.path), directory) || sameDir(dirname(layer.path), join(directory, ".opencode"))
+  const candidates = layers.source.layers.filter((layer) => existsSync(layer.path) || layer.kind === "global" || nearest(layer))
+  const options: WizardSelectOption<string>[] = candidates.map((layer) => ({
+    title: `${levelName(layer)}${existsSync(layer.path) ? "" : " (created on save)"}`,
+    value: layer.path,
+    description: [layer.path, sameDir(layer.path, layers.target.path) ? "- saves go here" : ""].filter(Boolean).join(" "),
+  }))
+  options.push({ title: "Where things come from", value: "__info__", description: "which file each agent, profile and preset is defined in" })
+  options.push({ title: "< Back", value: "__back__", description: "Return to main menu" })
+  const picked = await showMenu(api, { title: "Config level - the file saves go to", options, current: layers.target.path })
+  if (!picked || picked === "__back__") return
+  if (picked === "__info__") {
+    await showInfo(api, { title: "Config layers", message: layerSourcesText(layers) })
+    return levelPicker(api, settings)
+  }
+  const target = candidates.find((layer) => layer.path === picked)
+  if (target) {
+    layers.target = target
+    api.ui.toast({ variant: "info", title: `Config level: ${levelName(target)}`, message: `Saves go to ${target.path}` })
+  }
+}
+
+/**
+ * Writes the difference since the last save into the chosen layer file. The
+ * baseline moves to `after`, so a later save writes only what changed since.
+ * Returns undefined after showing the error.
+ */
+async function persistEdits(api: TuiPluginApi, settings: WizardSettings, after: SidecarConfig, quiet = false): Promise<SidecarSaveReport | undefined> {
+  const layers = settings.layers
+  if (!layers) {
+    saveSidecar(after, defaultSidecarPath(), { backup: false })
+    return { path: defaultSidecarPath(), changed: true, created: false, skipped: [] }
+  }
   try {
-    saveSidecar(config, defaultSidecarPath())
-    const reasons = uniqueReasons(settings)
-    const message = reasons.length > 0
-      ? [
-          "Saved with restart-required changes.",
+    const report = saveSidecarEdits({ source: layers.source, target: layers.target, baseline: layers.baseline, edited: after })
+    if (report.changed) {
+      layers.source = loadSidecarSource(wizardLayerContext(api), wizardHostOf(api))
+      layers.target = layers.source.layers.find((layer) => sameDir(layer.path, report.path)) ?? layers.target
+      layers.baseline = structuredClone(after)
+    }
+    if (!quiet && report.skipped.length > 0) {
+      await showAlert(api.ui, {
+        title: "Some changes were not written",
+        message: [
+          `${report.skipped.length} change(s) remove values that ${layers.source.loaded.filter((layer) => layer.kind !== "global").length > 0 ? "a lower layer" : "the global file"} defines; a layer can only override or switch off, not delete:`,
+          ...report.skipped.map((change) => `  - ${describePointer(change.path)}`),
           "",
-          ...reasons.map((reason) => `- ${reason}`),
-          "",
-          settings.hotChanges ? "Hot-reloadable runtime fields still apply on the next matching variant call." : "Restart OpenCode before relying on the changed task list/UI.",
-        ].join("\n")
+          "Switch those entries off instead (Toggle disable), or make the change at the level that defines them.",
+        ].join("\n"),
+      })
+    }
+    return report
+  } catch (err) {
+    await showAlert(api.ui, { title: "Save failed", message: String(err instanceof Error ? err.message : err) })
+    return undefined
+  }
+}
+
+async function saveConfig(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings): Promise<void> {
+  const report = await persistEdits(api, settings, config, true)
+  if (!report) return
+  if (!report.changed) {
+    await showInfo(api, { title: "Nothing to save", message: `No changes since the last save.\n\nConfig level: ${report.path}` })
+    return
+  }
+  const reasons = uniqueReasons(settings)
+  const notes = [
+    `Config level: ${report.path}${report.created ? " (created)" : ""}`,
+    ...(report.skipped.length > 0
+      ? ["", `${report.skipped.length} change(s) were not written because they remove values a lower layer defines (a layer can only override or switch off):`, ...report.skipped.map((change) => `  - ${describePointer(change.path)}`)]
+      : []),
+  ]
+  const message = [
+    reasons.length > 0
+      ? ["Saved with restart-required changes.", "", ...reasons.map((reason) => `- ${reason}`), "", settings.hotChanges ? "Hot-reloadable runtime fields still apply on the next matching variant call." : "Restart OpenCode before relying on the changed task list/UI."].join("\n")
       : settings.hotChanges
         ? "Saved. Runtime changes apply on the next matching variant call; no restart-required changes were recorded."
-        : "Saved. No changes requiring restart were recorded."
-    await showInfo(api, { title: reasons.length > 0 ? "Restart Required" : "Saved", message })
-    api.ui.toast({
-      variant: reasons.length > 0 ? "warning" : "success",
-      title: "Saved",
-      message: reasons.length > 0 ? "Restart OpenCode to apply task-list/UI changes." : "Runtime changes apply on the next matching variant call.",
-    })
-  } catch (err) {
-    await showAlert(api.ui, {
-      title: "Save failed",
-      message: String(err instanceof Error ? err.message : err),
-    })
-  }
+        : "Saved. No changes requiring restart were recorded.",
+    "",
+    ...notes,
+  ].join("\n")
+  await showInfo(api, { title: reasons.length > 0 ? "Restart Required" : "Saved", message })
+  api.ui.toast({
+    variant: reasons.length > 0 ? "warning" : "success",
+    title: "Saved",
+    message: reasons.length > 0 ? "Restart OpenCode to apply task-list/UI changes." : "Runtime changes apply on the next matching variant call.",
+  })
 }
 
 // Field prompting.
@@ -2673,7 +2807,7 @@ export async function promptForField(
   context?: { config: SidecarConfig; model: unknown; includeModelPresets?: boolean; descriptionVariant?: { agent: string; key: string; variant: VariantConfig } },
 ): Promise<unknown> {
   if (field === "model") {
-    const config = context?.config ?? loadSidecar(defaultSidecarPath())
+    const config = context?.config ?? loadSidecarLayers(wizardLayerContext(api), wizardHostOf(api))
     const models = modelOptions(api, config, { includePresets: context?.includeModelPresets })
     models.unshift({ title: "< Remove value >", value: "__remove__", description: "Delete this local model override", category: "Current field" })
     const picked = await showSelect(api.ui, { title: "Select model", options: models, current })
@@ -2686,7 +2820,7 @@ export async function promptForField(
   }
 
   if (field === "variant") {
-    const config = context?.config ?? loadSidecar(defaultSidecarPath())
+    const config = context?.config ?? loadSidecarLayers(wizardLayerContext(api), wizardHostOf(api))
     const resolved = resolveModelReference(api, config, context?.model)
     if (!resolved || resolved.variants.length === 0) {
       api.ui.toast({
@@ -2850,7 +2984,7 @@ async function profilePatchEditor(api: TuiPluginApi, title: string, patch: Profi
     const field = PROFILE_FIELD_DEFS.find((item) => item.key === picked.value)
     if (!field) continue
     const value = await promptForField(api, field.key, (current as Record<string, unknown>)[field.key] as string | undefined, {
-      config: loadSidecar(defaultSidecarPath()),
+      config: loadSidecarLayers(wizardLayerContext(api), wizardHostOf(api)),
       model: context?.model,
       includeModelPresets: field.key === "model",
     })
@@ -3094,7 +3228,7 @@ export async function profileSwitcher(
       if (currentLens === target) currentLens = newName.trim()
       continue
     }
-    const confirmed = await showConfirm(api.ui, { title: `Delete profile "${target}"?`, message: "The profile and all its overrides are removed from the sidecar. This cannot be undone (backups still apply)." })
+    const confirmed = await showConfirm(api.ui, { title: `Delete profile "${target}"?`, message: "The profile and all its overrides are removed at the current config level. A profile a lower layer also defines is switched off there instead of deleted. This cannot be undone (backups still apply)." })
     if (!confirmed) continue
     current = structuredClone(current)
     delete current.profiles[target]
@@ -3201,7 +3335,7 @@ async function profileEditorFlow(api: TuiPluginApi, config: SidecarConfig, setti
       continue
     }
     if (picked === "__delete__") {
-      const confirmed = await showConfirm(api.ui, { title: `Delete profile "${name}"?`, message: "The profile and all its overrides are removed from the sidecar. This cannot be undone (backups still apply)." })
+      const confirmed = await showConfirm(api.ui, { title: `Delete profile "${name}"?`, message: "The profile and all its overrides are removed at the current config level. A profile a lower layer also defines is switched off there instead of deleted. This cannot be undone (backups still apply)." })
       if (!confirmed) continue
       current = structuredClone(current)
       delete current.profiles[name]
@@ -3253,10 +3387,17 @@ export async function taskValidationScreen(api: TuiPluginApi, config: SidecarCon
 }
 
 export async function mainMenu(api: TuiPluginApi, config: SidecarConfig, settings: WizardSettings, host?: WizardHost, lens?: string): Promise<SidecarConfig> {
+  settings.layers ??= newWizardLayers(api, config)
   const agentCount = Object.keys(config.agents).length
   const vCount = variantCount(config)
 
   const opts: WizardSelectOption<string>[] = [
+    {
+      title: `Config level: ${levelName(settings.layers.target)}`,
+      value: "__level__",
+      description: `saves go to ${settings.layers.target.path}`,
+      help: "Which file saves go to. The config you edit here is every layer combined: the global file first, then this project's own files on top (wherever OpenCode reads its own config). Only what you change is written, into this one file.",
+    },
     {
       title: `Profile context: ${lens ?? "Global default"}`,
       value: "__lens__",
@@ -3270,12 +3411,12 @@ export async function mainMenu(api: TuiPluginApi, config: SidecarConfig, setting
     { title: "Edit parent fields", value: "edit-parent", description: "Override fields on an agent parent", help: "Parent fields can be propagated per field to variants. Red fields change cached task-list/UI metadata and require restart." },
     { title: "Edit variant", value: "edit-variant", description: "Change fields on an existing variant", help: "Variant fields override inherited parent values. Red fields require restart before OpenCode's task list/UI reflects them." },
     { title: "Toggle disable", value: "toggle", description: "Enable or disable agents/variants", danger: true, help: "Disable keeps config without deleting it. Task-list visibility updates after restart, and stale calls are blocked at runtime." },
-    { title: "Delete variant", value: "delete", description: "Remove a variant", danger: true, help: "Deletes a variant from the sidecar. Restart OpenCode to remove it from the cached task list." },
+    { title: "Delete variant", value: "delete", description: "Remove a variant", danger: true, help: "Deletes a variant from the sidecar file at the current Config level. A variant that a lower layer also defines is switched off there instead of deleted, so it cannot reappear from below. Restart OpenCode to remove it from the cached task list." },
     { title: "Info", value: "info", description: "Hot reload, restart boundaries, inheritance, and routing behavior", help: "Shows a quick guide. Red options or fields require restarting OpenCode to fully apply." },
     { title: "Run diagnostics", value: "diagnostics", description: "Check models, conflicts, plugin install, and task-callability", help: "Validates model references, alias conflicts, plugin install state, and parent subagent compatibility." },
     { title: "Debug & advanced", value: "advanced", description: "Debug mode, logs, UI size, and filters", help: "Advanced tools for routing diagnostics, wizard sizing, and wizard-local filtering." },
     { title: "Preview configuration", value: "preview", description: `View current config (${agentCount} agents, ${vCount} variants)`, help: "Shows the current sidecar config summary before saving." },
-    { title: "Save & exit", value: "save", description: "Write to disk with backup", help: "Saves agent-variants.jsonc. Runtime fields hot-reload; red task-list/UI fields require restart." },
+    { title: "Save & exit", value: "save", description: `Write changes to ${levelName(settings.layers.target)}`, help: "Writes what you changed into the file shown under Config level (default: the project's own file when it has one, else the global agent-variants.jsonc). Runtime fields hot-reload; red task-list/UI fields require restart." },
   ]
 
   const action = await showMenu(api, {
@@ -3284,6 +3425,9 @@ export async function mainMenu(api: TuiPluginApi, config: SidecarConfig, setting
   })
 
   switch (action) {
+    case "__level__":
+      await levelPicker(api, settings)
+      return mainMenu(api, config, settings, host, lens)
     case "__lens__": {
       const switched = await profileSwitcher(api, config, lens)
       if (switched) return mainMenu(api, switched.config, settings, host, switched.lens)
@@ -3309,7 +3453,7 @@ export async function mainMenu(api: TuiPluginApi, config: SidecarConfig, setting
       await showWizardInfo(api)
       return mainMenu(api, config, settings, host, lens)
     case "diagnostics":
-      await runDiagnostics(api, config)
+      await runDiagnostics(api, config, settings)
       return mainMenu(api, config, settings, host, lens)
     case "advanced":
       return mainMenu(api, await debugAdvancedMenu(api, config, settings), settings, host, lens)
@@ -3317,7 +3461,7 @@ export async function mainMenu(api: TuiPluginApi, config: SidecarConfig, setting
       if (await warnStructuralInProfile(api, lens)) return mainMenu(api, config, settings, host, lens)
       return mainMenu(api, await deleteVariant(api, config, settings), settings, host, lens)
     case "preview":
-      await previewConfig(api, config)
+      await previewConfig(api, config, settings)
       return mainMenu(api, config, settings, host, lens)
     case "save":
       if (host?.onSave) {
@@ -3373,7 +3517,7 @@ async function debugAdvancedMenu(api: TuiPluginApi, config: SidecarConfig, setti
     },
     { title: "View debug log", value: "view-log", description: "Show recent agent-variants.debug.log entries" },
     { title: "Clear debug log", value: "clear-log", description: "Empty agent-variants.debug.log" },
-    { title: "Config backups", value: "backups", description: "Preview, restore, and snapshot sidecar config" },
+    { title: "Config backups", value: "backups", description: "Preview, restore, and snapshot the global sidecar file" },
     ...(isEmbeddedScope(api)
       ? []
       : [
@@ -3401,9 +3545,9 @@ async function debugAdvancedMenu(api: TuiPluginApi, config: SidecarConfig, setti
   const action = await showMenu(api, { title: "Debug & advanced", options: opts })
   switch (action) {
     case "debug":
-      return debugAdvancedMenu(api, await toggleDebug(api, config), settings)
+      return debugAdvancedMenu(api, await toggleDebug(api, config, settings), settings)
     case "prompt-markers":
-      return debugAdvancedMenu(api, await togglePromptMarkers(api, config), settings)
+      return debugAdvancedMenu(api, await togglePromptMarkers(api, config, settings), settings)
     case "view-log":
       await viewDebugLog(api)
       return debugAdvancedMenu(api, config, settings)
@@ -3413,11 +3557,11 @@ async function debugAdvancedMenu(api: TuiPluginApi, config: SidecarConfig, setti
     case "backups":
       return debugAdvancedMenu(api, await configBackupsMenu(api, config), settings)
     case "ui-size":
-      return debugAdvancedMenu(api, await updateUiSettings(api, config, { width: nextWizardDialogSize(api) }), settings)
+      return debugAdvancedMenu(api, await updateUiSettings(api, config, settings, { width: nextWizardDialogSize(api) }), settings)
     case "ui-height": {
       const height = await showHeightSlider(api, config)
       if (height === undefined) return debugAdvancedMenu(api, config, settings)
-      return debugAdvancedMenu(api, await updateUiSettings(api, config, { height_percent: height }), settings)
+      return debugAdvancedMenu(api, await updateUiSettings(api, config, settings, { height_percent: height }), settings)
     }
     case "filter":
       settings.subagentCapableOnly = !settings.subagentCapableOnly

@@ -18,7 +18,8 @@
  */
 
 import { createSignal } from "solid-js"
-import { defaultConfigDir, defaultSidecarPath, diagnoseConfig, emptyConfig, loadSidecar, type AgentMode } from "./config.js"
+import { diagnoseConfig, safeLoadSidecarLayers, type AgentMode } from "./config.js"
+import { globalConfigDir } from "./config-layers.js"
 import { declarePaletteCategory, schedulePaletteReconcile } from "./palette-category.js"
 import type { TuiHostApi, TuiHostKeymapLayer } from "./tui-host.js"
 import { applyWizardUiSettings, mainMenu, newWizardSettings } from "./wizard.js"
@@ -222,7 +223,7 @@ export function buildV2HostApi(context: V2TuiContext): TuiHostApi {
     },
     get path() {
       const dir = locationRef()?.directory ?? process.cwd()
-      return { config: defaultConfigDir(), directory: dir, worktree: dir }
+      return { config: globalConfigDir("v2", process.env), directory: dir, worktree: dir }
     },
   }
 
@@ -403,16 +404,15 @@ export function buildV2HostApi(context: V2TuiContext): TuiHostApi {
   }) as TuiHostApi & { __disposeFns: Array<() => void>; __refreshConfigDocs: () => Promise<void>; __startupSync: () => Promise<void> }
 }
 
+/** The sidecar for the wizard's folder: every layer v2 reads for its own config. */
+function sidecarFor(api: TuiHostApi) {
+  return safeLoadSidecarLayers({ directory: api.state.path?.directory ?? process.cwd() }, "v2")
+}
+
 async function openWizard(api: TuiHostApi) {
   const extended = api as TuiHostApi & { __refreshConfigDocs?: () => Promise<void> }
   void extended.__refreshConfigDocs?.()
-  const config = (() => {
-    try {
-      return loadSidecar(defaultSidecarPath())
-    } catch {
-      return emptyConfig()
-    }
-  })()
+  const config = sidecarFor(api)
   applyWizardUiSettings(api, config)
   await mainMenu(api, config, newWizardSettings(true))
 }
@@ -421,13 +421,7 @@ async function runStartupDiagnostics(context: V2TuiContext, api: TuiHostApi) {
   try {
     const extended = api as TuiHostApi & { __startupSync: () => Promise<void> }
     await extended.__startupSync()
-    const sidecar = (() => {
-      try {
-        return loadSidecar(defaultSidecarPath())
-      } catch {
-        return emptyConfig()
-      }
-    })()
+    const sidecar = sidecarFor(api)
     const agents = context.data.location.agent.list() ?? []
     const agentModes: Record<string, AgentMode> = {}
     const agentIds: string[] = []

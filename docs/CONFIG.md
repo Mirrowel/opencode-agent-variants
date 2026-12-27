@@ -1,15 +1,27 @@
 # Agent Variants Config
 
-The plugin reads `~/.config/opencode/agent-variants.jsonc`. This sidecar file is separate from `opencode.json`; OpenCode config remains the source of truth for providers, base agents, permissions, and built-in behavior.
+The plugin reads `agent-variants.jsonc` from wherever OpenCode reads its own config, so a project can override the global setup. This sidecar file is separate from `opencode.json`; OpenCode config remains the source of truth for providers, base agents, permissions, and built-in behavior.
 
 See `agent-variants.example.jsonc` for a fully commented starter file.
+
+## Where The Config Is Read From
+
+Every file below is read, lowest priority first, and overlaid on the ones before it:
+
+1. The global config folder: `~/.config/opencode/agent-variants.jsonc` (`$XDG_CONFIG_HOME/opencode` when set).
+2. The opened folder and each of its ancestors up to the drive root: `agent-variants.jsonc` and `.opencode/agent-variants.jsonc` in each (the closer one wins). `OPENCODE_DISABLE_PROJECT_CONFIG` turns these off, as it does for OpenCode.
+3. `~/.opencode/agent-variants.jsonc` and `$OPENCODE_CONFIG_DIR/agent-variants.jsonc` (OpenCode v1 only; on v2 `OPENCODE_CONFIG_DIR` is the global folder).
+
+How layers combine follows OpenCode v2's rule: agents, variants, presets and profiles inherit field by field; a block the higher layer mentions is taken whole (`options`, `propagate`, `inherit`, `match`, `routing`, `taskValidation`, `ui`); a list is replaced. A higher layer cannot delete what a lower one defines. To remove something, switch it off: `disable: true` works on parents, variants, profiles and model presets, and a higher layer can switch it back on. A file that does not parse is skipped and reported in the wizard's diagnostics.
+
+In the wizard, `Config level` chooses the file saves go to: the project's own file when the project has one, else the global file. The wizard always shows every layer combined and writes only what you changed into that one file. Deleting an entry that a lower layer also defines writes `disable: true` instead.
 
 ## Top-Level Fields
 
 - `debug`: boolean. Enables routing/model diagnostic toasts and file logging. This is hot-read by the server plugin, so toggling it from the wizard takes effect immediately. When disabled, debug toasts and debug log writes are suppressed.
 - `routing`: runtime routing preferences. `routing.prompt_markers` defaults to `false`; the default markerless path correlates child sessions through OpenCode task metadata and avoids putting random route tokens in prompts. Enable prompt markers only as a legacy debug fallback.
 - `ui`: wizard display preferences. `width` is `medium`, `large`, or `xlarge`; `height_percent` is a fine-grained max-height percentage clamped to 25-100. `height` is kept as a preset/reference fallback (`compact` = 32, `normal` = 50, `tall` = 68, `max` = 100).
-- `models`: named model presets. Each preset has `model` and can also provide `label`, `variant`, `temperature`, `top_p`, and `options`.
+- `models`: named model presets. Each preset has `model` and can also provide `label`, `variant`, `temperature`, `top_p`, `options`, and `disable` (a disabled preset stops resolving; variants naming it run on the preset name itself).
 - `agents`: parent-agent entries. Each key is a built-in or configured OpenCode agent name.
 
 Debug, routing-toggle, and UI-only saves do not create backup entries. Meaningful config saves are backed up in `~/.config/opencode/agent-variants.backup.json` as a reverse-patch journal, capped to the latest 50 patch restore points. The wizard's `Debug & advanced` > `Config backups` menu can create full snapshots, preview valid restore points, restore them, optionally create a full backup before restore, and delete full snapshots. Full snapshots are not auto-pruned.

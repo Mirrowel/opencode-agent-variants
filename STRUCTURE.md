@@ -11,14 +11,22 @@ agent-variants/
 │   ├── v2-types.ts           # Hand-written minimal v2 context types
 │   ├── config.ts             # Config schemas, I/O, validation, diagnostics, profiles
 │   ├── palette-category.ts   # Shared palette category registry for sibling Mirrowel plugins
-│   ├── selfwire.ts           # v1 TUI self-wiring (mirror server registration into tui.json)
+│   ├── selfwire-core.ts      # v1 TUI self-wiring logic, shared identical copy (createSelfwire)
+│   ├── selfwire.ts           # v1 TUI self-wiring for THIS plugin (names the plugin; 20 lines)
+│   ├── config-layers.ts      # Where OpenCode reads config + merge rules, shared identical copy
+│   ├── jsonc-edit.ts         # Guarded surgical JSONC edit engine, shared identical copy
 │   ├── tui.tsx               # Dual-target TUI plugin entry (v1 tui factory + v2 setup)
 │   ├── v2-tui.ts             # v2 TUI adapter + setup (implements TuiHostApi)
 │   ├── tui-host.ts           # Host-agnostic TuiHostApi interface the wizard targets
 │   └── wizard.tsx            # TUI wizard library (Solid JSX) — dialogs, flows, embed exports
 ├── dist/                     # Compiled output (JS + .d.ts)
 ├── docs/                     # User-facing documentation
-├── scripts/                  # Build/release helper scripts
+├── scripts/                  # Build, test and release helper scripts
+│   ├── shared-manifest.json         # Which shared copies this repository carries (sha256 each)
+│   ├── shared-copies-check.mjs      # Fails when a shared copy differs from the manifest
+│   ├── config-layers-tests.mjs      # Tests of the shared copies (replays the oracle's results)
+├── tools/                    # Developer tools, not shipped
+│   ├── config-oracle.mjs            # Asks the installed opencode what it really loads and merges
 ├── .github/                  # CI workflows and release tooling
 │   ├── workflows/            # GitHub Actions
 │   └── scripts/              # CI helper scripts
@@ -102,6 +110,6 @@ agent-variants/
 
 **New v2 behavior:** Add server-side routing to `src/v2-server.ts` (register callbacks inside `createV2ServerSetup()`; extend `assembleV2Agents()` / `resolveExecutionAgent()` / `applyContextOverrides()` / the `tool.execute.before` hidden-base guard) and TUI adapter behavior to `src/v2-tui.ts` (`buildV2HostApi()` / `createV2TuiSetup()`); expose new v2 context surfaces in `src/v2-types.ts` and new wizard-facing host surfaces in `src/tui-host.ts`. Never import `@opencode-ai/plugin` from a `v2-*` module at runtime
 
-**New self-wire rule:** Add to `src/selfwire.ts` — spec identity matching in `isAgentVariantsSpec()` / `isConfigStudioSpec()`, and layer discovery in `opencodeLayerPaths()` / `tuiLayerPaths()`
+**New self-wire rule:** Add to `src/selfwire-core.ts` (an identical copy in subagent-explorer: change one, copy to both, then `node scripts/shared-copies-check.mjs --update` and copy the manifest) — spec identity matching in `isPluginSpec()`, layer discovery in `opencodeLayerPaths()` / `tuiLayerPaths()`, the mirror logic in `createSelfwire()`. `src/selfwire.ts` only names the plugin.
 
 **Shared utilities:** Add to `src/config.ts` for config-related helpers; add to `src/index.ts` for routing-related helpers; add to `src/palette-category.ts` for palette/category integration shared across Mirrowel plugins

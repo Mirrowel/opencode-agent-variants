@@ -1,9 +1,24 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { homedir } from "node:os"
-import { parse, stringify } from "comment-json"
 import { z } from "zod"
+import { applyOpsToData, editConfigFile, parseJsonc, parseJsoncObject, rollingBackup, type EditOp } from "./jsonc-edit.js"
+import {
+  diffLayers,
+  getIn,
+  mergeLayers,
+  pluginFileLayers,
+  sameDir,
+  setIn,
+  deleteIn,
+  xdgConfigDir,
+  type FileLayer,
+  type HostGeneration,
+  type LayerChange,
+  type LayerContext,
+  type LayerKind,
+  type Pointer,
+} from "./config-layers.js"
 
 export const BUILTIN_AGENT_DESCRIPTIONS: Record<string, string> = {
   build: "The default agent. Executes tools based on configured permissions.",
@@ -86,6 +101,8 @@ const ModelShortcut = z.object({
   temperature: z.number().finite().optional(),
   top_p: z.number().finite().optional(),
   options: z.record(z.string(), z.unknown()).optional(),
+  /** Switches the shortcut off without deleting it; a higher layer can switch it back on. */
+  disable: z.boolean().optional(),
 })
 
 const UiSettings = z.object({
@@ -145,6 +162,8 @@ const ProfileAgentEntry = z.object({
 const Profile = z.object({
   match: ProfileMatch.optional(),
   agents: z.record(z.string(), ProfileAgentEntry).default({}),
+  /** Switches the profile off without deleting it: it never activates and a manual pin to it is ignored. */
+  disable: z.boolean().optional(),
 })
 
 export const SidecarConfig = z.object({
@@ -159,10 +178,11 @@ export const SidecarConfig = z.object({
      z.object({
       disable: z.boolean().optional(),
       /**
-       * Disable the BASE agent only: the parent is hidden from the model's
-       * task-list and fresh direct calls are rejected ("use a variant"),
-       * while every variant stays fully callable. Full `disable` still
-       * removes the entire family.
+       * Disable the BASE agent only: the parent is marked `hidden` and fresh
+       * direct calls are rejected ("use a variant"), while every variant
+       * stays fully callable. The task list still shows the parent (opencode
+       * 1.19.6 ignores `hidden` there); the before-hook enforces the disable.
+       * Full `disable` still removes the entire family.
        */
       disable_base: z.boolean().optional(),
       /**
@@ -240,20 +260,28 @@ export function profileMatchesModel(match: ProfileMatch | undefined, providerID:
   return match.variant.includes(effective)
 }
 
+/** The highest-priority layer's manual profile pin, when it names a profile that is not switched off. */
+export function pinnedProfile(config: SidecarConfig): ActiveProfile | undefined {
+  const manual = config.routing.activeProfile
+  if (manual === undefined) return undefined
+  const pinned = config.profiles[manual]
+  if (!pinned || pinned.disable === true) return undefined
+  return { name: manual, source: "manual" }
+}
+
 /**
  * Resolves the active profile for a primary model. Ordered evaluation with
  * last-match-wins (documented semantics); a manual activeProfile pin wins
- * over automatic matching. Returns undefined when nothing applies.
+ * over automatic matching. A profile switched off with `disable` never
+ * activates. Returns undefined when nothing applies.
  */
 export function resolveActiveProfile(config: SidecarConfig, primary?: { providerID: string; modelID: string; variant?: string }): ActiveProfile | undefined {
-  const manual = config.routing.activeProfile
-  if (manual !== undefined) {
-    if (config.profiles[manual]) return { name: manual, source: "manual" }
-    return undefined
-  }
+  const manual = pinnedProfile(config)
+  if (config.routing.activeProfile !== undefined) return manual
   if (!primary) return undefined
   let hit: ActiveProfile | undefined
   for (const [name, profile] of Object.entries(config.profiles)) {
+    if (profile.disable === true) continue
     if (profileMatchesModel(profile.match, primary.providerID, primary.modelID, primary.variant)) hit = { name, source: "auto" }
   }
   return hit
@@ -465,8 +493,9 @@ export function effectiveVariantPatch(parent: ParentPatch, variant: VariantConfi
   return mergePatches(inheritedPatch(parent, variant), variant)
 }
 
+/** The global config folder as OpenCode resolves it (`$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). Agent Variants keeps its log and backup journal here. */
 export function defaultConfigDir() {
-  return join(homedir(), ".config", "opencode")
+  return xdgConfigDir(process.env)
 }
 
 /** The unified "task-list & calling" modes for an AV parent. One picker in
@@ -531,7 +560,7 @@ export function healSidecarBaseFlags(
 
 
 export function defaultSidecarPath(configDir = defaultConfigDir()) {
-  return join(configDir, "agent-variants.jsonc")
+  return join(configDir, SIDECAR_NAME)
 }
 
 export function debugLogPath(configDir = defaultConfigDir()) {
@@ -548,7 +577,210 @@ export function emptyConfig(): SidecarConfig {
 
 export function loadSidecar(filePath = defaultSidecarPath()) {
   if (!existsSync(filePath)) return emptyConfig()
-  return SidecarConfig.parse(parse(readFileSync(filePath, "utf8")))
+  const report = parseJsonc(readFileSync(filePath, "utf8"))
+  if (report.errors.length > 0) throw new Error(`${filePath} is not valid JSONC: ${report.errors[0]}`)
+  return SidecarConfig.parse(report.data)
+}
+
+// ---------------------------------------------------------------------------
+// Layered sidecar. The file is read wherever OpenCode reads its own config,
+// lowest priority first (config-layers.ts owns that lookup), and the layers
+// combine with v2's overlay rule: agents, variants, presets and profiles
+// inherit field by field; `options` and the settings blocks are replaced
+// whole; a list is replaced; removal is a `disable` flag in the higher layer.
+// ---------------------------------------------------------------------------
+
+export const SIDECAR_NAME = "agent-variants.jsonc"
+
+/** Keys whose object the higher layer takes whole instead of merging key by key. */
+export const SIDECAR_WHOLE_KEYS: ReadonlySet<string> = new Set(["options", "propagate", "inherit", "match", "routing", "taskValidation", "ui"])
+
+export type SidecarLayer = FileLayer & { raw: Record<string, unknown> }
+
+export type SidecarSource = {
+  host: HostGeneration
+  /** Every candidate file, lowest priority first, existing or not. */
+  layers: FileLayer[]
+  /** The files that exist and parse, in the same order. */
+  loaded: SidecarLayer[]
+  /** Per-file problems; a bad file is left out rather than failing the load. */
+  diagnostics: Diagnostic[]
+  /** The layers combined and validated, defaults filled once. */
+  config: SidecarConfig
+}
+
+function parseSidecarFile(file: FileLayer, diagnostics: Diagnostic[]): SidecarLayer | undefined {
+  let raw: unknown
+  try {
+    const report = parseJsonc(readFileSync(file.path, "utf8"))
+    if (report.errors.length > 0) throw new Error(report.errors[0])
+    raw = report.data
+  } catch (error) {
+    diagnostics.push({ level: "error", message: `Sidecar file ${file.path} could not be read and was left out: ${error instanceof Error ? error.message : String(error)}` })
+    return undefined
+  }
+  if (!isPlainObject(raw)) {
+    diagnostics.push({ level: "error", message: `Sidecar file ${file.path} is not a JSON object and was left out.` })
+    return undefined
+  }
+  const checked = SidecarConfig.safeParse(raw)
+  if (!checked.success) {
+    const issue = checked.error.issues[0]
+    diagnostics.push({ level: "error", message: `Sidecar file ${file.path} is invalid and was left out: ${issue?.path.join(".") || "(root)"}: ${issue?.message ?? "invalid value"}` })
+    return undefined
+  }
+  return { ...file, raw: raw as Record<string, unknown> }
+}
+
+/** Reads every sidecar layer for a context and combines them. */
+export function loadSidecarSource(ctx: LayerContext, host: HostGeneration): SidecarSource {
+  const layers = pluginFileLayers(SIDECAR_NAME, ctx, host)
+  const diagnostics: Diagnostic[] = []
+  const loaded: SidecarLayer[] = []
+  for (const file of layers) {
+    if (!existsSync(file.path)) continue
+    const layer = parseSidecarFile(file, diagnostics)
+    if (layer) loaded.push(layer)
+  }
+  const merged = mergeLayers<Record<string, unknown>>(loaded.map((layer) => layer.raw), { wholeKeys: SIDECAR_WHOLE_KEYS })
+  let config: SidecarConfig
+  try {
+    config = SidecarConfig.parse(merged)
+  } catch (error) {
+    const issue = error instanceof z.ZodError ? error.issues[0] : undefined
+    diagnostics.push({ level: "error", message: `The sidecar layers do not combine into a valid config and were all ignored: ${issue?.path.join(".") || "(root)"}: ${issue?.message ?? String(error)}` })
+    config = emptyConfig()
+  }
+  return { host, layers, loaded, diagnostics, config }
+}
+
+/** The combined sidecar for a context. A bad file leaves a diagnostic and is left out; nothing throws. */
+export function loadSidecarLayers(ctx: LayerContext, host: HostGeneration): SidecarConfig {
+  return loadSidecarSource(ctx, host).config
+}
+
+/** The combined sidecar, or an empty one: for runtime paths that must keep working on a bad file. */
+export function safeLoadSidecarLayers(ctx: LayerContext, host: HostGeneration): SidecarConfig {
+  try {
+    return loadSidecarLayers(ctx, host)
+  } catch {
+    return emptyConfig()
+  }
+}
+
+/** The file Save writes to by default: the project's own when it has one (the closest), else the global file. */
+export function defaultSidecarTarget(source: SidecarSource): FileLayer {
+  const own = [...source.loaded].reverse().find((layer) => layer.kind === "project" || layer.kind === "opencode-dir")
+  return own ?? source.layers[0]
+}
+
+/** True when a path addresses an entry a layer can only switch off: a parent, a variant, a profile or a model preset. */
+function isDisableableEntry(path: Pointer): boolean {
+  const [a, _b, c, d] = path
+  return (path.length === 2 && (a === "agents" || a === "profiles" || a === "models")) || (path.length === 4 && a === "agents" && c === "variants")
+}
+
+/** A change inside a whole-key block is written as that whole block. */
+function widenToWholeKey(change: LayerChange, edited: unknown): LayerChange {
+  const index = change.path.findIndex((segment) => SIDECAR_WHOLE_KEYS.has(String(segment)))
+  if (index < 0 || change.op !== "set") return change
+  const path = change.path.slice(0, index + 1)
+  return { op: "set", path, value: getIn(edited, path) }
+}
+
+export type SidecarSaveReport = {
+  path: string
+  changed: boolean
+  created: boolean
+  /** Changes that were not written because they would remove something a lower layer defines. */
+  skipped: LayerChange[]
+}
+
+/**
+ * Writes what changed between `baseline` and `edited` into ONE layer file,
+ * leaving every other layer alone, and edits that file surgically (its
+ * comments and formatting stay). A whole-key block is written whole; an
+ * entry (parent, variant, profile, preset) a lower layer also defines is
+ * never deleted, it gets `disable: true` here instead so it cannot reappear
+ * from below. Other removals of inherited values are reported in `skipped`,
+ * not written. A target file with JSONC errors is refused (the file is left
+ * as it is).
+ */
+export function saveSidecarEdits(options: { source: SidecarSource; target: FileLayer; baseline: unknown; edited: unknown; backup?: boolean }): SidecarSaveReport {
+  const { target } = options
+  // Without the as-loaded baseline every value would look new and the whole
+  // config would land in one file, so this refuses instead of guessing.
+  if (!isPlainObject(options.baseline)) throw new Error("saveSidecarEdits needs the baseline: the combined config as it was loaded")
+  const existed = existsSync(target.path)
+  const previousText = existed ? readFileSync(target.path, "utf8") : ""
+  const report = parseJsonc(previousText)
+  // An empty file is a new document, not a broken one.
+  if (previousText.trim() && report.errors.length > 0) throw new Error(`${target.path} has JSONC parse errors (${report.errors[0]}); fix the file before saving into it`)
+  const raw = (isPlainObject(report.data) ? report.data : {}) as Record<string, unknown>
+  const order = new Map(options.source.layers.map((layer, index) => [layer.path, index]))
+  const targetRank = order.get(target.path) ?? 0
+  const lower = options.source.loaded.filter((layer) => (order.get(layer.path) ?? 0) < targetRank)
+  const skipped: LayerChange[] = []
+  const ops: EditOp[] = []
+  for (const change of diffLayers(options.baseline, options.edited).map((item) => widenToWholeKey(item, options.edited))) {
+    if (change.op === "set") {
+      ops.push({ op: "set", path: change.path.map((segment) => segment as string | number), value: change.value })
+      continue
+    }
+    const path = change.path.map((segment) => segment as string | number)
+    if (isDisableableEntry(change.path)) {
+      // An entry a lower layer also defines is switched off here, never
+      // deleted: deleting would only uncover the lower copy. One this file
+      // defines alone is really deleted.
+      if (lower.some((layer) => getIn(layer.raw, change.path) !== undefined)) ops.push({ op: "set", path: [...path, "disable"], value: true })
+      else if (getIn(raw, change.path) !== undefined) ops.push({ op: "delete", path })
+      continue
+    }
+    if (getIn(raw, change.path) !== undefined) ops.push({ op: "delete", path })
+    else skipped.push(change)
+  }
+  if (ops.length === 0) return { path: target.path, changed: false, created: false, skipped }
+  const next = applyOpsToData(raw, ops)
+  const checked = SidecarConfig.safeParse(next)
+  if (!checked.success) {
+    const issue = checked.error.issues[0]
+    throw new Error(`The edit would leave ${target.path} invalid: ${issue?.path.join(".") || "(root)"}: ${issue?.message ?? "invalid value"}`)
+  }
+  const result = editConfigFile(target.path, ops, { reason: "agent-variants", backup: options.backup === false ? undefined : rollingBackup(".bak") })
+  if (!result.ok) throw new Error(`${target.path}: ${result.error}`)
+  if (existed && isGlobalSidecar(target.path)) {
+    try {
+      writePatchBackup(SidecarConfig.parse(raw), checked.data, backupJournalPath())
+    } catch {
+      // The file is written; a journal problem must not fail the save.
+    }
+  }
+  return { path: target.path, changed: true, created: !existed, skipped }
+}
+
+function isGlobalSidecar(path: string): boolean {
+  return sameDir(dirname(path), defaultConfigDir())
+}
+
+/** Writes one value into the layer that owns `under` (the highest layer defining it; the global file when none does). Returns an error message, or undefined on success. */
+export function writeSidecarValue(source: SidecarSource, under: Pointer, pointer: Pointer, value: unknown): string | undefined {
+  let owner: SidecarLayer | undefined
+  for (const layer of [...source.loaded].reverse()) {
+    if (getIn(layer.raw, under) !== undefined) {
+      owner = layer
+      break
+    }
+  }
+  const target = owner ?? source.layers[0]
+  try {
+    const before = existsSync(target.path) ? readFileSync(target.path, "utf8") : ""
+    const raw = parseJsoncObject(before) ?? {}
+    SidecarConfig.parse(setIn(raw, pointer, value))
+    const result = editConfigFile(target.path, [{ op: "set", path: pointer.map((segment) => segment as string | number), value }], { reason: "agent-variants" })
+    return result.ok || result.error === "no changes were produced" ? undefined : `${target.path}: ${result.error}`
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
 }
 
 export function emptyBackupJournal(): BackupJournal {
@@ -633,7 +865,7 @@ export function saveSidecar(config: SidecarConfig, filePath = defaultSidecarPath
   mkdirSync(dirname(filePath), { recursive: true })
   if (previous && options?.backup !== false) writePatchBackup(previous, parsed, backupJournalPath(dirname(filePath)))
   const temp = `${filePath}.tmp`
-  writeFileSync(temp, `${stringify(parsed, null, 2)}\n`)
+  writeFileSync(temp, `${JSON.stringify(parsed, null, 2)}\n`)
   renameSync(temp, filePath)
   return { changed: true }
 }
@@ -749,11 +981,18 @@ export function applyPromptPatch(
 
 export function resolveModel(input: string | undefined, config: SidecarConfig) {
   if (!input) return
-  return config.models[input]?.model ?? input
+  const shortcut = config.models[input]
+  return shortcut && shortcut.disable !== true ? shortcut.model : input
+}
+
+/** A model shortcut by name, unless it is switched off. */
+export function enabledModelShortcut(config: SidecarConfig, name: string | undefined) {
+  const shortcut = name ? config.models[name] : undefined
+  return shortcut && shortcut.disable !== true ? shortcut : undefined
 }
 
 export function applyModelPresetPatch(patch: AgentPatch, config: SidecarConfig): AgentPatch {
-  const preset = patch.model ? config.models[patch.model] : undefined
+  const preset = enabledModelShortcut(config, patch.model)
   if (!preset) return patch
   return Object.fromEntries(
     PATCH_FIELDS.flatMap((field) => {
@@ -769,7 +1008,8 @@ export function applyModelPresetPatch(patch: AgentPatch, config: SidecarConfig):
 
 export function modelLabel(input: string | undefined, config: SidecarConfig) {
   if (!input) return "the configured model"
-  return config.models[input]?.label ?? config.models[input]?.model ?? input
+  const shortcut = enabledModelShortcut(config, input)
+  return shortcut?.label ?? shortcut?.model ?? input
 }
 
 export function splitModelRef(model: string | undefined) {
@@ -805,9 +1045,8 @@ function modelSelectionSource(model: string | undefined, config: SidecarConfig) 
   const resolved = resolveModel(model, config)
   const rawModelID = splitModelRef(model)?.modelID
   const resolvedModelID = splitModelRef(resolved)?.modelID
-  const shortcut = model && config.models[model] ? model : undefined
-  const label = model ? config.models[model]?.label : undefined
-  return [shortcut, rawModelID, resolvedModelID, label].filter(Boolean).join(" ")
+  const shortcut = enabledModelShortcut(config, model)
+  return [shortcut ? model : undefined, rawModelID, resolvedModelID, shortcut?.label].filter(Boolean).join(" ")
 }
 
 export function inferredSelectionPreset(parent: string, key: string, variant: Pick<VariantConfig, "name" | "model" | "variant">, config: SidecarConfig) {
@@ -895,7 +1134,7 @@ export function generatedVariantDescription(parent: string, key: string, variant
 export function generatedParentDescription(baseDescription: string | undefined, parent: string, aliases: string[]) {
   const base = baseDescription?.trim() || BUILTIN_AGENT_DESCRIPTIONS[parent] || ""
   if (aliases.length === 0) return base
-  const suffix = `Available variants: ${aliases.join(", ")}. If the user explicitly asks for one of these aliases, call that exact variant alias instead of ${parent}.`
+  const suffix = `Variants of this agent: ${aliases.join(", ")}. If the user explicitly asks for one of them, call that variant instead of ${parent}.`
   if (base.includes(suffix)) return base
   return [base, suffix].filter(Boolean).join(" ")
 }
@@ -992,6 +1231,7 @@ export function diagnoseConfig(config: SidecarConfig, input: { agents: string[];
   diagnostics.push({ level: "info", message: `Debug mode is ${config.debug ? "enabled" : "disabled"}.` })
 
   for (const [key, preset] of Object.entries(config.models)) {
+    if (preset.disable === true) diagnostics.push({ level: "info", message: `Model preset "${key}" is disabled; variants naming it run on the preset name itself until it is enabled again.` })
     for (const issue of validatePatchModel(`Model preset "${key}"`, preset, config, catalog)) {
       diagnostics.push({ level: "warning", message: issue })
     }
@@ -1001,9 +1241,12 @@ export function diagnoseConfig(config: SidecarConfig, input: { agents: string[];
   const manualProfile = config.routing.activeProfile
   if (manualProfile !== undefined && !config.profiles[manualProfile]) {
     diagnostics.push({ level: "error", message: `routing.activeProfile "${manualProfile}" does not match any profile; automatic model matching is suppressed until the pin is cleared.` })
+  } else if (manualProfile !== undefined && config.profiles[manualProfile]?.disable === true) {
+    diagnostics.push({ level: "error", message: `routing.activeProfile "${manualProfile}" is disabled; no profile is active and automatic model matching is suppressed until the pin is cleared or the profile is enabled.` })
   }
   const seenMatches = new Map<string, string>()
   for (const [name, profile] of Object.entries(config.profiles)) {
+    if (profile.disable === true) diagnostics.push({ level: "info", message: `Profile "${name}" is disabled and never activates.` })
     if (profile.match) {
       const key = `${profile.match.model}|${typeof profile.match.variant === "string" ? profile.match.variant : Array.isArray(profile.match.variant) ? [...profile.match.variant].sort().join(",") : "*"}`
       const previous = seenMatches.get(key)

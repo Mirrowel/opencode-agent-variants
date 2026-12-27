@@ -9,13 +9,14 @@
 - v1 TUI self-wiring: the v1 server plugin mirrors its own registration into a same-level `tui.json` when a matching TUI entry is absent, correcting stale mirrors and duplicates so the wizard command loads; it stands down entirely when Config Studio is registered anywhere
 - Dual-entry plugin architecture: server hooks for runtime routing + TUI for configuration
 - Sidecar config file (`agent-variants.jsonc`) separate from OpenCode's own config
+- Layered sidecar: read wherever OpenCode reads its own config for the opened folder (the global file, then the project's own files on top, in v2's file order on both hosts) and combined with v2's overlay rule: objects key by key, `options` and the settings blocks whole, lists replaced, removal by `disable`
 - Markerless route correlation by default: child sessions are matched through OpenCode task metadata (`sessionId`) and task call IDs with fail-closed semantics (no fingerprint heuristics); legacy prompt markers are an opt-in debug fallback (v1 only — v2 routing is structural and needs no correlation)
 - Hot-reload boundary: runtime fields (model, prompt, temperature) apply per-call; structural fields (description, color, name) require restart on v1 — on v2, a sidecar directory watcher triggers `ctx.agent.reload()`, so structural changes apply live
 - Conditional profile overlays: named profiles patch hot-reload fields only, activated automatically by the primary session's model (last-match-wins) or manually pinned via `routing.activeProfile`; overlays stack on top of the global default per task call with no restart
 - Two-phase model validation: shape (`provider/model` format) checks run synchronously at startup; provider/model existence checks run asynchronously once OpenCode's merged provider catalog is available, with diagnostic toasts delivered through a retry-capable queue
 - Automatic config backups with patch-chain reversal on every save
 - Internal-only routing metadata: route state stays in memory and task `state.metadata`; legacy markers and residual artifacts are stripped from model-visible output; stored task parts are auto-repaired when needed, but a repair only ever rewrites a completed snapshot — a running or unknown-status part is never reverted
-- Base-only parent disable: a sidecar `disable_base` flag (or a config-hidden parent that has at least one enabled variant) hides the parent from the task list while keeping it registered so variants stay callable; fresh direct calls fail with the enabled-variant list, resumes may only continue tasks that ran the base, and variant copies strip any inherited `hidden`; with `default_variant` set, a call typed as the base resolves to that variant instead, for direct calls and (once the task id is validated) for resumes
+- Base-only parent disable: a sidecar `disable_base` flag (or a config-hidden parent that has at least one enabled variant) marks the parent `hidden` and keeps it registered so variants stay callable; the flag does not remove the parent from the task list (opencode 1.19.6's task tool ignores `hidden`, which only affects the TUI switcher and "Agent not found" hints), so the before-hook is what enforces the disable: fresh direct calls fail with the enabled-variant list, resumes may only continue tasks that ran the base, and variant copies strip any inherited `hidden`; with `default_variant` set, a call typed as the base resolves to that variant instead, for direct calls and (once the task id is validated) for resumes
 - Continuation task-id validation: `task_id` (v1) and `sessionID` (v2) resumes are validated before routing — an unresolvable id is a hard error carrying a typo-corrected id (tiered fuzzy/prefix-aligned match) and the session's recent subagent list instead of silently degrading to a fresh task, and a session owned by a different parent is rejected too (v2 core's bare bogus-id error is pre-empted)
 - Variant-key resume matching: a guarded continuation may flip the parent agent only when the variant key matches (`explore-seek` <-> `general-seek`); cross-key resumes are rejected with the counterpart alias, a base resume of a variant child offers the requested parent's same-key variant, and children without reachable metadata fail open
 
@@ -32,7 +33,7 @@
 - Purpose: Ensures the wizard command loads when agent-variants is registered as a server plugin without a matching TUI registration
 - Location: `src/selfwire.ts`
 - Contains: `ensureTuiRegistration()` mirrors the standalone server registration into `tui.json` at the same config level (global → global, project → project), recognizing any agent-variants checkout (`isAgentVariantsSpec()`), preferring local checkouts over npm installs, removing stale mirrors, and deduping duplicates; writes atomically with timestamped backups under `~/.config/opencode/agent-variants/selfwire-backups`
-- Depends on: `comment-json`, `node:fs`, `node:path`, `node:url`
+- Depends on: `src/selfwire-core.ts` (the shared self-wire logic; this layer only names the plugin), `node:url`
 - Used by: the v1 plugin factory in `src/index.ts`; skipped entirely when Config Studio is registered anywhere (it embeds the wizard), and never imported by the v2 setup (v2 auto-discovers `./tui` from server-declared plugins)
 
 **OpenCode v2 Server Layer:**
@@ -53,7 +54,7 @@
 - Purpose: Defines Zod schemas for sidecar config, backup journal, and patches; loads/saves JSONC config; validates model references
 - Location: `src/config.ts`
 - Contains: Zod schemas (`SidecarConfig` with per-agent `disable` / `disable_base` flags and the `taskValidation` tuning block, `Patch`, `Variant`, `ModelShortcut`, `Profile`, `ProfilePatch`, `BackupJournal`), config I/O, model catalog builder, diagnostics engine (including base-only disable reachability warnings), template rendering, selection presets, profile overlay resolution and lens helpers, and the unknown-task-id suggestion builder (`buildUnknownTaskIdMessage()`, `levenshteinWithin()`)
-- Depends on: `zod`, `comment-json`, `node:crypto`, `node:fs`, `node:path`, `node:os`
+- Depends on: `zod`, `jsonc-parser` (through `src/jsonc-edit.ts`), `src/config-layers.ts`, `node:crypto`, `node:fs`, `node:path`
 - Used by: `src/index.ts`, `src/v2-server.ts`, `src/v2-tui.ts`, `src/tui.tsx`, and `src/wizard.tsx`
 
 **TUI Plugin (Wizard UI):**
@@ -75,12 +76,12 @@
 **Config Assembly (Startup):**
 
 1. OpenCode loads plugin via `src/server.ts` — `src/server.ts`
-2. `loadSidecar()` reads `~/.config/opencode/agent-variants.jsonc` — `src/config.ts`
+2. `loadSidecarSource()` reads every `agent-variants.jsonc` OpenCode would read for the folder (the global file first, then the project's own root-level and `.opencode` files, `~/.opencode` and `OPENCODE_CONFIG_DIR` on v1) and overlays them — `src/config.ts`, `src/config-layers.ts`
 3. The v1 plugin factory calls `ensureTuiRegistration()` to mirror the server registration into the same-level `tui.json` so the wizard command loads (a no-op on v2 and when Config Studio is registered) — `src/selfwire.ts`, `src/index.ts`
 4. `assembleAgents()` merges parent patches, variant patches, model presets, and auto-inferred selection-guidance descriptions into `cfg.agent` entries — `src/index.ts`, `src/config.ts`
-5. Parent descriptions get appended variant alias list and selection guidance via `generatedParentDescription()` when variants exist — `src/index.ts`, `src/config.ts`
+5. Parent descriptions get a note naming their variants (`Variants of this agent: ... If the user explicitly asks for one of them, call that variant instead of <parent>.`) via `generatedParentDescription()` when variants exist; a parent without a description of its own gets the plugin's copy of the built-in text (`BUILTIN_AGENT_DESCRIPTIONS`) as the base — `src/index.ts`, `src/config.ts`
 6. Generated aliases are registered as virtual routes with metadata-based routing (built-ins) or cloned agents (custom agents) — `src/index.ts`
-7. Parents with `disable_base`, and config-hidden parents that have at least one enabled variant, are marked `hidden` and collected in `hiddenBaseParents`; variant copies have any inherited `hidden` stripped so only the base leaves the task list — `src/index.ts`
+7. Parents with `disable_base`, and config-hidden parents that have at least one enabled variant, are marked `hidden` and collected in `hiddenBaseParents`; variant copies have any inherited `hidden` stripped so the copies stay listed. The base itself stays in the task list too: opencode's task tool lists every non-primary agent regardless of `hidden`, and `hiddenBaseParents` is what makes the before-hook reject or reroute direct calls to the base — `src/index.ts`
 8. Shape diagnostics (malformed `provider/model` references, conflicts, alias collisions, disabled entries, base-only disable reachability) are emitted immediately; patches with shape errors have their model fields stripped — `src/index.ts`, `src/config.ts`
 9. `refreshMergedCatalog()` asynchronously fetches OpenCode's merged provider catalog via `client.provider.list` (falling back to `client.config.providers`) with retry backoff, then runs existence validation against it — `src/index.ts`
 10. `flushDiagnosticQueue()` delivers deferred diagnostics as warning toasts with retry support (toasts can be undeliverable before the TUI is ready) — `src/index.ts`
@@ -106,13 +107,21 @@
 1. User invokes `Agent Variants: Configure` command from palette or slash command — `src/tui.tsx`, `src/wizard.tsx`
 2. `mainMenu()` loop presents wizard options (add, edit, delete, presets, profiles, diagnostics, etc.); a Profile context row at the top switches the editing lens between the global default and a named profile overlay — `src/wizard.tsx`
 3. Config mutations happen in-memory via `structuredClone()` copies; in a profile lens, editors write profile overrides (hot fields only) and structural rows gray out — `src/wizard.tsx`
-4. `saveConfig()` writes to sidecar file via `saveSidecar()` with automatic backup creation; embedding hosts pass a `WizardHost` with `onSave` to stage the config into a unified change queue instead of writing immediately — `src/tui.tsx`, `src/wizard.tsx`, `src/config.ts`
+4. `saveConfig()` writes what changed since the config was loaded into ONE layer file via `saveSidecarEdits()` (the project's own file when it has one, else the global file; the `Config level` row picks another; a whole-key block is written whole, an inherited entry is switched off with `disable` instead of deleted, other removals of inherited values are reported); embedding hosts pass a `WizardHost` with `onSave` to stage the config into a unified change queue instead of writing immediately — `src/tui.tsx`, `src/wizard.tsx`, `src/config.ts`
 
 **Config Backup System:**
 
 1. `saveSidecar()` diffs previous vs. next config and writes a reverse-patch to the backup journal — `src/config.ts`
 2. Full snapshots are created manually or before restores — `src/config.ts`
 3. Restore walks the patch chain backward, validating hashes at each step — `src/config.ts`
+
+## Config Layers And File Editing
+
+Three source files are identical copies in agent-variants, opencode-config-studio and subagent-explorer (selfwire-core.ts in two of them), marked `EXTRACT-CANDIDATE` in their headers and kept identical by hash: `scripts/shared-manifest.json` lists the copies this repository carries, `scripts/shared-copies-check.mjs` (run by `ci:package`) fails when a copy's bytes differ, and `--update` re-records the listed files only. No repository reads another; a change is made once and copied by hand. Extracting them into a package later means lifting the files unchanged.
+
+- `src/config-layers.ts`: where OpenCode reads config and how layers combine. Folder walk (`walkUp`: nearest first, to the stop folder or the drive root), the global folder (`globalConfigDir`: the folder the host reports, else v2's `OPENCODE_CONFIG_DIR` rule, else the XDG default), the layer lists (`opencodeConfigLayers`, `tuiConfigLayers`, `pluginFileLayers`) and the merge helpers (`mergeLayers` with whole/concat keys, `mergeLikeV1`, plugin-list union, `diffLayers`, `layerDefining`). Verified against the installed opencode 1.19.6 by `tools/config-oracle.mjs`; its results are replayed in `scripts/config-layers-tests.mjs`.
+- `src/jsonc-edit.ts`: the JSONC edit engine over `jsonc-parser` (the library OpenCode uses for its own config). `editConfigFile` parses, applies ops surgically (comments, formatting and key order elsewhere stay), verifies the result against the ops replayed on the data, backs up through a hook, writes atomically and reads back. A file with parse errors is refused, never rewritten. This replaced whole-file rewrites through `comment-json`, which on an unparseable file wrote a near-empty document over the user's file.
+- `src/selfwire-core.ts`: the v1 TUI self-wire, parametrized by plugin identity (`createSelfwire`); mirrors the server registration into the tui file of the same level, touching only its `plugin` list.
 
 ## Key Abstractions
 
@@ -127,9 +136,9 @@
 - Pattern: In-memory lookup object stored in `virtualRoutes`, `pending`, `bySession`, and `byCall` maps; session bindings are tracked on the route (`boundSessions`) and cleared when the call ends (`tool.execute.after` on success, the `event` hook's terminal task-part update on failure or abort) so post-call messages to a subagent session never inherit a stale route
 
 **HiddenBaseParents:**
-- Purpose: The set of sidecar-managed parents whose base is hidden so only their variants are directly callable
+- Purpose: The set of sidecar-managed parents whose base is closed to fresh direct calls so only their variants are directly callable
 - Location: `src/index.ts` (`__testAssembleAgents()` return) and `src/v2-server.ts` (`V2Assembly.hiddenBaseParents`)
-- Pattern: Populated from the agent entry's `disable_base` or from a config-hidden parent that has at least one enabled variant (so an agent can never become unreachable and unmanaged hidden agents are never touched); v1 additionally sets `hidden` on the parent definition and deletes inherited `hidden` from variant copies, while v2 sets `hidden` on the parent clone; the before-hook rejects fresh direct calls with the enabled-variant list and permits only resumes whose recorded variant key matches the request (v1 reads the AV alias from tail-windowed task-part metadata, v2 compares the child session's `agent`), offering the requested parent's same-key counterpart and failing open when the child's metadata is unreachable
+- Pattern: Populated from the agent entry's `disable_base` or from a config-hidden parent that has at least one enabled variant (so an agent can never become unreachable and unmanaged hidden agents are never touched); v1 additionally sets `hidden` on the parent definition and deletes inherited `hidden` from variant copies, while v2 sets `hidden` on the parent clone; on the v1 host (opencode 1.19.6) `hidden` leaves the base listed in the task list, so the before-hook is the only enforcement: it rejects fresh direct calls with the enabled-variant list and permits only resumes whose recorded variant key matches the request (v1 reads the AV alias from tail-windowed task-part metadata, v2 compares the child session's `agent`), offering the requested parent's same-key counterpart and failing open when the child's metadata is unreachable
 
 **TaskCandidate:**
 - Purpose: A subagent session of the calling session surfaced in the enriched unknown-task-id rejection
@@ -209,4 +218,4 @@
 
 **Palette Category:** Sibling Mirrowel plugins loaded in the same session share one combined palette section via the process-wide registry in `src/palette-category.ts`. Each plugin declares its label at TUI activation; a delayed reconciler joins all labels (alphabetical, deterministic) and stamps both `category` (v1 command objects) and `group` (v2 keymap commands) on every registered command.
 
-**Storage:** Sidecar config at `~/.config/opencode/agent-variants.jsonc`, backup journal at `~/.config/opencode/agent-variants.backup.json`, debug log at `~/.config/opencode/agent-variants.debug.log`.
+**Storage:** The sidecar is read from every layer: `<global config dir>/agent-variants.jsonc`, then `agent-variants.jsonc` and `.opencode/agent-variants.jsonc` of the opened folder and its ancestors, plus `~/.opencode` and `OPENCODE_CONFIG_DIR` on v1 (the global config dir is `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). The backup journal (`agent-variants.backup.json`) and the debug log (`agent-variants.debug.log`) live in the global config dir; a project file gets a rolling `.bak` next to it.

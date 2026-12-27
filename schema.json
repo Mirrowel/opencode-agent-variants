@@ -107,6 +107,9 @@
               "type": "string"
             },
             "additionalProperties": {}
+          },
+          "disable": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -237,6 +240,9 @@
                 }
               }
             }
+          },
+          "disable": {
+            "type": "boolean"
           }
         }
       }

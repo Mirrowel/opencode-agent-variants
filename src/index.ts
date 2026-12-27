@@ -10,22 +10,22 @@ import {
   buildUnknownTaskIdMessage,
   BUILTIN_AGENT_MODES,
   BUILTIN_AGENT_DESCRIPTIONS,
-  defaultConfigDir,
-  defaultSidecarPath,
   debugLogPath,
+  defaultConfigDir,
   effectiveVariantPatch,
   generatedVariantDescription,
   generatedParentDescription,
   hasPromptPatch,
   hasRequestPatch,
   healSidecarBaseFlags,
-  loadSidecar,
+  loadSidecarLayers,
+  loadSidecarSource,
   modelCatalogFromProviders,
   overlayProfilePatch,
   parseVariantAnnotation,
   resolveActiveProfile,
   resolveModel,
-  saveSidecar,
+  safeLoadSidecarLayers,
   splitModelRef,
   stripVariantNotes,
   formatVariantNote,
@@ -35,6 +35,7 @@ import {
   validateModel,
   validateModelShape,
   validateModelVariant,
+  writeSidecarValue,
   type AgentPatch,
   type Diagnostic,
   type ModelCatalog,
@@ -44,6 +45,7 @@ import {
   type VariantConfig,
   variantName,
 } from "./config.js"
+import type { LayerContext } from "./config-layers.js"
 
 type AgentConfig = Record<string, any>
 type RuntimeRoute = {
@@ -315,22 +317,6 @@ function agentMode(config: AgentConfig | undefined, agent: string) {
   return config?.mode ?? BUILTIN_AGENT_MODES[agent] ?? "all"
 }
 
-function debugEnabled() {
-  try {
-    return loadSidecar(defaultSidecarPath()).debug
-  } catch {
-    return false
-  }
-}
-
-function promptMarkersEnabled() {
-  try {
-    return loadSidecar(defaultSidecarPath()).routing.prompt_markers
-  } catch {
-    return false
-  }
-}
-
 function mergeOptions(target: Record<string, unknown> | undefined, source: Record<string, unknown> | undefined) {
   return { ...(target ?? {}), ...(source ?? {}) }
 }
@@ -470,12 +456,14 @@ export function __testAssembleAgents(cfg: Record<string, any>, sidecar: SidecarC
       diagnostics.push({ level: "warning", agent: parent, message: `${issue}; model fields skipped for parent override.` })
     }
     cfg.agent[parent] = applyConfigPatch({ ...(parentConfig ?? {}) }, parentPatch, sidecar, base, isBuiltin, templateContext(parent, undefined, {}, sidecar))
-    // Base-disable (any variant): hide the parent from the model's task list
-    // while keeping it registered (AV's variant routing executes it
-    // internally). Idempotent for parents already hidden in config; this is
-    // also the in-memory correction when disable_base is set without hidden.
-    // The before-hook rejects (or reroutes, with a default_variant) fresh
-    // direct calls; resumes (task_id) stay allowed.
+    // Base-disable (any variant): mark the parent hidden while keeping it
+    // registered (AV's variant routing executes it internally). The flag
+    // does not remove it from the task list (opencode's task tool ignores
+    // `hidden`); hiddenBaseParents plus the before-hook enforce the disable.
+    // Idempotent for parents already hidden in config; this is also the
+    // in-memory correction when disable_base is set without hidden. The
+    // before-hook rejects (or reroutes, with a default_variant) fresh direct
+    // calls; resumes (task_id) stay allowed.
     if (baseDisabled) {
       ;(cfg.agent[parent] as AgentConfig).hidden = true
     }
@@ -911,8 +899,8 @@ async function sessionModel(client: any, sessionID: string): Promise<SessionMode
   return model
 }
 
-async function debugToast(client: any, _enabled: boolean, title: string, message: string) {
-  if (!debugEnabled()) return
+async function debugToast(client: any, enabled: boolean, title: string, message: string) {
+  if (!enabled) return
   try {
     appendFileSync(debugLogPath(defaultConfigDir()), `${new Date().toISOString()} ${title}: ${message}\n`)
   } catch {
@@ -936,8 +924,8 @@ async function debugToast(client: any, _enabled: boolean, title: string, message
   )
 }
 
-function debugLog(_enabled: boolean, title: string, message: string) {
-  if (!debugEnabled()) return
+function debugLog(enabled: boolean, title: string, message: string) {
+  if (!enabled) return
   try {
     appendFileSync(debugLogPath(defaultConfigDir()), `${new Date().toISOString()} ${title}: ${message}\n`)
   } catch {
@@ -1115,12 +1103,12 @@ async function applyProfileBaseParent(
   parentTaskPart: any,
   parentSessionID: string | undefined,
   output: { message: { model?: { providerID: string; modelID: string; variant?: string } } },
+  config: SidecarConfig,
 ): Promise<string | undefined> {
   if (!agent || !parentTaskPart) return undefined
   const metadata = parentTaskPart?.state?.metadata as Record<string, unknown> | undefined
   const variantMeta = metadata?.agentVariants as Record<string, unknown> | undefined
   if (variantMeta && typeof variantMeta.alias === "string") return undefined
-  const config = loadSidecar(defaultSidecarPath())
   if (Object.keys(config.profiles).length === 0) return undefined
   const primary = parentSessionID ? await sessionModel(client, parentSessionID) : undefined
   const active = resolveActiveProfile(config, primary)
@@ -1357,13 +1345,6 @@ async function repairLiveTaskPart(input: { client: any; directory: string; sessi
 }
 
 async function warningToast(client: any, diagnostic: Diagnostic) {
-  if (debugEnabled()) {
-    try {
-      appendFileSync(debugLogPath(defaultConfigDir()), `${new Date().toISOString()} ${diagnostic.level.toUpperCase()}: ${diagnostic.message}\n`)
-    } catch {
-      // Diagnostics should never affect startup.
-    }
-  }
   if (diagnostic.level === "info") return true
   if (typeof client?.tui?.showToast !== "function") return false
   try {
@@ -1472,8 +1453,7 @@ function catalogDiagnostics(config: SidecarConfig, catalog: ModelCatalog) {
   return diagnostics
 }
 
-function liveRoute(staticRoute: RuntimeRoute, catalog: ModelCatalog | undefined, primary?: SessionModel) {
-  const config = loadSidecar(defaultSidecarPath())
+function liveRoute(staticRoute: RuntimeRoute, catalog: ModelCatalog | undefined, primary: SessionModel | undefined, config: SidecarConfig) {
   const entry = config.agents[staticRoute.parent]
   const variant = entry?.variants[staticRoute.key]
   if (!entry || entry.disable === true || !variant || variant.disable === true) {
@@ -1505,9 +1485,13 @@ function liveRoute(staticRoute: RuntimeRoute, catalog: ModelCatalog | undefined,
 
 type V1HookSet = Awaited<ReturnType<Plugin>>
 
-/** Builds the v1 hook set. `plugin` loads the real sidecar and runs the
- * self-wire; tests inject their own sidecar through __testInternals. */
-async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig): Promise<V1HookSet> {
+/** Builds the v1 hook set. `plugin` loads the real sidecar (every layer, see
+ * config.ts) and runs the self-wire; tests inject their own sidecar through
+ * __testInternals. Hot paths re-read the layers for this instance's folder. */
+async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig, startupDiagnostics: Diagnostic[] = []): Promise<V1HookSet> {
+  const sidecarContext: LayerContext = { directory: input.directory, worktree: input.worktree }
+  const currentSidecar = () => safeLoadSidecarLayers(sidecarContext, "v1")
+  const debugOn = () => currentSidecar().debug
   let virtualRoutes = new Map<string, RuntimeRoute>()
   let hiddenBaseParents = new Set<string>()
   let defaultReroutes = new Map<string, string>()
@@ -1546,6 +1530,7 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
     }
     if (diagnosticQueue.size > 0) scheduleDiagnosticFlush()
   }
+  queueDiagnostics(startupDiagnostics)
 
   const flushDiagnosticQueue = async () => {
     if (diagnosticFlushing) return
@@ -1559,7 +1544,7 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
         }
         item.attempts++
         if (item.attempts >= DIAGNOSTIC_RETRY_DELAYS.length) {
-          debugLog(debugEnabled(), "Agent variant diagnostic toast deferred", `failed to deliver after ${item.attempts} attempt(s): ${item.diagnostic.message}`)
+          debugLog(debugOn(), "Agent variant diagnostic toast deferred", `failed to deliver after ${item.attempts} attempt(s): ${item.diagnostic.message}`)
           diagnosticQueue.delete(key)
           continue
         }
@@ -1578,19 +1563,19 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
       await delay(wait)
       const nextCatalog = await fetchMergedCatalog(input.client)
       if (!nextCatalog || nextCatalog.providers.size === 0) {
-        debugLog(debugEnabled(), "Agent variant provider catalog pending", `merged catalog unavailable after ${wait}ms`)
+        debugLog(debugOn(), "Agent variant provider catalog pending", `merged catalog unavailable after ${wait}ms`)
         continue
       }
       catalog = nextCatalog
       debugLog(
-        debugEnabled(),
+        debugOn(),
         "Agent variant provider catalog ready",
         `${nextCatalog.providers.size} provider(s), ${nextCatalog.refs.size} model reference(s), ${nextCatalog.variants.size} variant set(s)`,
       )
-      queueDiagnostics(catalogDiagnostics(loadSidecar(defaultSidecarPath()), nextCatalog))
+      queueDiagnostics(catalogDiagnostics(currentSidecar(), nextCatalog))
       return
     }
-    debugLog(debugEnabled(), "Agent variant provider catalog unavailable", "deferred model validation could not obtain OpenCode's merged provider catalog")
+    debugLog(debugOn(), "Agent variant provider catalog unavailable", "deferred model validation could not obtain OpenCode's merged provider catalog")
   }
 
   return {
@@ -1615,9 +1600,12 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
         })),
       )
       if (healed.length > 0) {
+        // The flag lands in the file that defines the parent (the global
+        // file when none does), so a project's own entry is healed in place.
         let healError: string | undefined
         try {
-          saveSidecar(sidecar, defaultSidecarPath(), { backup: true })
+          const source = loadSidecarSource(sidecarContext, "v1")
+          healError = healed.map((item) => writeSidecarValue(source, ["agents", item.agent], ["agents", item.agent, "disable_base"], true)).find((message) => message !== undefined)
         } catch (error) {
           healError = error instanceof Error ? error.message : String(error)
         }
@@ -1628,13 +1616,13 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
               agent: item.agent,
               message: healError
                 ? `Parent "${item.agent}": disable_base self-heal could not be persisted (${healError}) - treated as base-disable in-memory.`
-                : `Parent "${item.agent}": hidden without a disable_base key (legacy state) - disable_base=true pinned to the sidecar.`,
+                : `Parent "${item.agent}": hidden without a disable_base key (legacy state) - disable_base=true pinned in the sidecar file that defines it.`,
             },
           ])
         }
       }
       void refreshMergedCatalog().catch((error) => {
-        debugLog(debugEnabled(), "Agent variant provider catalog error", error instanceof Error ? error.message : String(error))
+        debugLog(debugOn(), "Agent variant provider catalog error", error instanceof Error ? error.message : String(error))
       })
     },
     "tool.execute.before": async (hookInput, output) => {
@@ -1663,7 +1651,7 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
       // recorded variant against the default variant.
       if (!staticRoute && !continuation && defaultReroutes.has(args.subagent_type)) {
         const rerouted = defaultReroutes.get(args.subagent_type)!
-        debugLog(debugEnabled(), "AGENT-VARIANTS reroute (default variant)", `${args.subagent_type} -> ${rerouted}`)
+        debugLog(debugOn(), "AGENT-VARIANTS reroute (default variant)", `${args.subagent_type} -> ${rerouted}`)
         args.subagent_type = rerouted
         staticRoute = virtualRoutes.get(rerouted)
       }
@@ -1765,7 +1753,7 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
                   SWITCH_TAG_RE.test(args.description ?? "")
                 if (switchOptIn) {
                   deliberateSwitchFrom = recordedAlias
-                  debugLog(debugEnabled(), "Agent variant deliberate switch", `${continuation}: ${recordedAlias} -> ${staticRoute.alias} ([switch] opt-in)`)
+                  debugLog(debugOn(), "Agent variant deliberate switch", `${continuation}: ${recordedAlias} -> ${staticRoute.alias} ([switch] opt-in)`)
                 } else {
                   const flips = [...virtualRoutes.values()]
                     .filter((route) => route.key === recordedKey && route.alias !== recordedAlias)
@@ -1818,10 +1806,9 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
         return
       }
       const primary = await sessionModel(input.client, hookInput.sessionID)
-      const route = liveRoute(staticRoute, catalog, primary)
-      if (!catalog) debugLog(debugEnabled(), "Agent variant validation deferred", `${route.alias}: merged provider catalog is not ready; OpenCode provider validation will be used if needed`)
-      cleanupPending(pending, tokenRoutes)
-      const usePromptMarker = promptMarkersEnabled()
+      const route = liveRoute(staticRoute, catalog, primary, currentSidecar())
+      if (!catalog) debugLog(debugOn(), "Agent variant validation deferred", `${route.alias}: merged provider catalog is not ready; OpenCode provider validation will be used if needed`)
+      const usePromptMarker = currentSidecar().routing.prompt_markers
       const token = usePromptMarker ? randomUUID() : undefined
       if (token) tokenRoutes.set(token, route)
       // One canonical route object per call: byCall, the pending queue, and
@@ -2001,7 +1988,7 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
       if (parentTaskPart) {
         debugLog(sidecar.debug, "Agent variant metadata route miss", `session=${hookInput.sessionID}; parent task=${parentTaskPart.id ?? "unknown"}; call=${parentTaskPart.callID ?? "unknown"}`)
       }
-      const appliedProfile = await applyProfileBaseParent(input.client, hookInput.agent, parentTaskPart, parentSessionID, output)
+      const appliedProfile = await applyProfileBaseParent(input.client, hookInput.agent, parentTaskPart, parentSessionID, output, currentSidecar())
       if (appliedProfile) {
         await debugToast(
           input.client,
@@ -2076,7 +2063,10 @@ async function createHooks(input: Parameters<Plugin>[0], sidecar: SidecarConfig)
 }
 
 const plugin: Plugin = async (input) => {
-  const sidecar = loadSidecar(defaultSidecarPath())
+  // The sidecar is read wherever OpenCode reads its own config for this
+  // folder: the global file first, then the project's own files on top.
+  const source = loadSidecarSource({ directory: input.directory, worktree: input.worktree }, "v1")
+  const sidecar = source.config
   // v1-only: mirror the standalone server registration into tui.json at the
   // same config level. Stands down entirely when Config Studio is registered
   // anywhere (it embeds agent-variants and provides the wizard UI). v2 hosts
@@ -2087,7 +2077,7 @@ const plugin: Plugin = async (input) => {
   } else if (wire.status === "failed") {
     debugLog(sidecar.debug, "Agent variant self-wire failed", wire.error)
   }
-  return createHooks(input, sidecar)
+  return createHooks(input, sidecar, source.diagnostics)
 }
 
 export default plugin

@@ -31,8 +31,8 @@
  * helpers from config.ts.
  */
 
-import { appendFileSync, unwatchFile, watch as fsWatch, watchFile as fsWatchFile } from "node:fs"
-import { basename, dirname } from "node:path"
+import { appendFileSync, existsSync, unwatchFile, watch as fsWatch, watchFile as fsWatchFile } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import {
   applyModelPresetPatch,
   applyPromptPatch,
@@ -41,26 +41,27 @@ import {
   buildUnknownTaskIdMessage,
   SWITCH_TAG_RE,
   SWITCH_VARIANT_HINT,
-  defaultConfigDir,
-  defaultSidecarPath,
   debugLogPath,
+  defaultConfigDir,
   effectiveVariantPatch,
-  emptyConfig,
   generatedParentDescription,
   generatedVariantDescription,
   hasPromptPatch,
   healSidecarBaseFlags,
-  loadSidecar,
+  loadSidecarSource,
   overlayProfilePatch,
+  pinnedProfile,
   profileParentPatch,
   profileVariantPatch,
   resolveActiveProfile,
   resolveModel,
-  saveSidecar as saveSidecarConfig,
+  safeLoadSidecarLayers,
+  SIDECAR_NAME,
   splitModelRef,
   templateContext,
   validateModelShape,
   variantName,
+  writeSidecarValue,
   type AgentPatch,
   type Diagnostic,
   type ProfilePatch,
@@ -68,6 +69,7 @@ import {
   type TaskCandidate,
   type VariantConfig,
 } from "./config.js"
+import { existingLayers, pluginFileLayers, type LayerContext } from "./config-layers.js"
 import type {
   V2AgentEditor,
   V2AgentInfo,
@@ -197,24 +199,7 @@ function hasRequestPatch(patch: AgentPatch) {
   return patch.temperature !== undefined || patch.top_p !== undefined || patch.options !== undefined
 }
 
-function safeSidecar(): SidecarConfig {
-  try {
-    return loadSidecar(defaultSidecarPath())
-  } catch {
-    return emptyConfig()
-  }
-}
-
-function debugLog(message: string) {
-  try {
-    if (!safeSidecar().debug) return
-    appendFileSync(debugLogPath(defaultConfigDir()), `${new Date().toISOString()} ${message}\n`)
-  } catch {
-    // Logging must never affect routing.
-  }
-}
-
-function logDiagnostics(diagnostics: Diagnostic[]) {
+function logDiagnosticsWith(debugLog: (message: string) => void, diagnostics: Diagnostic[]) {
   for (const diagnostic of diagnostics) {
     if (diagnostic.level === "info") continue
     debugLog(`AGENT-VARIANTS ${diagnostic.level.toUpperCase()}: ${diagnostic.message}`)
@@ -748,13 +733,29 @@ export function createV2ServerSetup(): V2ServerSetup {
     const sessionCaches = createSessionCaches(context)
     let closed = false
 
+    // The sidecar is read wherever v2 reads its own config for this folder,
+    // on every use, so edits to any layer apply live.
+    const sidecarContext = (): LayerContext => ({
+      directory: (context.location as { directory?: string } | undefined)?.directory ?? process.cwd(),
+    })
+    const safeSidecar = () => safeLoadSidecarLayers(sidecarContext(), "v2")
+    const debugLog = (message: string) => {
+      try {
+        if (!safeSidecar().debug) return
+        appendFileSync(debugLogPath(defaultConfigDir()), `${new Date().toISOString()} ${message}\n`)
+      } catch {
+        // Logging must never affect routing.
+      }
+    }
+    const logDiagnostics = (diagnostics: Diagnostic[]) => logDiagnosticsWith(debugLog, diagnostics)
+
     /** Resolves the active profile for a caller session against one sidecar snapshot. */
     const activeProfileFor = async (
       sidecar: SidecarConfig,
       sessionID: string,
     ): Promise<{ name: string; source: "manual" | "auto" } | undefined> => {
-      const pin = sidecar.routing.activeProfile
-      if (pin) return sidecar.profiles[pin] ? { name: pin, source: "manual" as const } : undefined
+      const pin = pinnedProfile(sidecar)
+      if (sidecar.routing.activeProfile !== undefined) return pin
       const root = await sessionCaches.rootModel(sessionID)
       if (!root) return undefined
       return resolveActiveProfile(sidecar, { providerID: root.providerID, modelID: root.id, variant: root.variant })
@@ -775,9 +776,12 @@ export function createV2ServerSetup(): V2ServerSetup {
         })),
       )
       if (healed.length > 0) {
+        // The flag lands in the file that defines the parent (the global
+        // file when none does), so a project's own entry is healed in place.
         let healError: string | undefined
         try {
-          saveSidecarConfig(sidecar, defaultSidecarPath(), { backup: true })
+          const source = loadSidecarSource(sidecarContext(), "v2")
+          healError = healed.map((item) => writeSidecarValue(source, ["agents", item.agent], ["agents", item.agent, "disable_base"], true)).find((message) => message !== undefined)
         } catch (error) {
           healError = error instanceof Error ? error.message : String(error)
         }
@@ -910,9 +914,11 @@ export function createV2ServerSetup(): V2ServerSetup {
     registrations.push(agentRegistration, beforeRegistration, afterRegistration, contextRegistration)
 
     // Sidecar watcher: structural changes go live via a debounced agent
-    // reload (the transform re-reads the sidecar on every replay). Watching
-    // the parent directory survives the sidecar's atomic temp+rename saves
-    // on every platform.
+    // reload (the transform re-reads every layer on every replay). Every
+    // existing layer file is watched, plus the opened folder and its
+    // .opencode so a newly created project file is noticed too. Watching
+    // directories survives the sidecar's atomic temp+rename saves on every
+    // platform.
     let reloadTimer: ReturnType<typeof setTimeout> | undefined
     const scheduleReload = () => {
       if (closed || reloadTimer !== undefined) return
@@ -927,50 +933,55 @@ export function createV2ServerSetup(): V2ServerSetup {
       }, SIDE_RELOAD_DEBOUNCE_MS)
       ;(reloadTimer as unknown as { unref?: () => void }).unref?.()
     }
-    const sidecarPath = defaultSidecarPath()
-    const sidecarDir = dirname(sidecarPath)
-    const sidecarBase = basename(sidecarPath)
-    let watcher: ReturnType<typeof fsWatch> | undefined
-    let usingWatchFile = false
-    const startWatchFile = () => {
-      if (usingWatchFile) return
-      usingWatchFile = true
+    const directory = sidecarContext().directory
+    const watched = new Map<string, string>()
+    for (const layer of existingLayers(pluginFileLayers(SIDECAR_NAME, sidecarContext(), "v2"))) watched.set(dirname(layer.path), basename(layer.path))
+    for (const folder of [directory, join(directory, ".opencode")]) if (existsSync(folder)) watched.set(folder, SIDECAR_NAME)
+    const watchers: Array<ReturnType<typeof fsWatch>> = []
+    const fallbackFiles: string[] = []
+    const startWatchFile = (file: string) => {
       try {
-        fsWatchFile(sidecarPath, { interval: 2000 }, () => scheduleReload())
+        fsWatchFile(file, { interval: 2000 }, () => scheduleReload())
+        fallbackFiles.push(file)
       } catch {
         // No watcher at all: hot reload still applies on host-triggered replays.
       }
     }
-    try {
-      watcher = fsWatch(sidecarDir, { persistent: false }, (_kind, filename) => {
-        if (!filename || filename === sidecarBase) scheduleReload()
-      })
-      watcher.on("error", () => {
-        try {
-          watcher?.close()
-        } catch {
-          /* already closed */
-        }
-        watcher = undefined
-        startWatchFile()
-      })
-    } catch {
-      watcher = undefined
-      startWatchFile()
+    for (const [folder, file] of watched) {
+      try {
+        const watcher = fsWatch(folder, { persistent: false }, (_kind, filename) => {
+          if (!filename || filename === file) scheduleReload()
+        })
+        watcher.on("error", () => {
+          try {
+            watcher.close()
+          } catch {
+            /* already closed */
+          }
+          startWatchFile(join(folder, file))
+        })
+        watchers.push(watcher)
+      } catch {
+        startWatchFile(join(folder, file))
+      }
     }
 
     return () => {
       closed = true
       if (reloadTimer !== undefined) clearTimeout(reloadTimer)
-      try {
-        watcher?.close()
-      } catch {
-        /* already closed */
+      for (const watcher of watchers) {
+        try {
+          watcher.close()
+        } catch {
+          /* already closed */
+        }
       }
-      try {
-        unwatchFile(sidecarPath)
-      } catch {
-        /* not watched */
+      for (const file of fallbackFiles) {
+        try {
+          unwatchFile(file)
+        } catch {
+          /* not watched */
+        }
       }
       sessionCaches.clear()
       for (const registration of registrations) {
