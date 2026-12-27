@@ -41,6 +41,26 @@ import * as serverEntry from "../dist/server.js"
 import * as tuiEntry from "../dist/tui.js"
 import { assembleV2Agents, applyContextOverrides, composeVariantPatch, createV2ServerSetup, parentCloneId, resolveExecutionAgent, variantCloneId, v2CounterpartAlias, v2ResumeViolation } from "../dist/v2-server.js"
 
+/**
+ * Points every "home" a config lookup honors at the given folder until the
+ * returned function runs: HOME and USERPROFILE (os.homedir), OPENCODE_TEST_HOME,
+ * and XDG_CONFIG_HOME (the shared config-layers module reads it first, and CI
+ * runners set it), which is cleared so no test can reach a real config folder.
+ */
+function fakeHome(dir) {
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, OPENCODE_TEST_HOME: process.env.OPENCODE_TEST_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }
+  process.env.HOME = dir
+  process.env.USERPROFILE = dir
+  process.env.OPENCODE_TEST_HOME = dir
+  delete process.env.XDG_CONFIG_HOME
+  return () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
 function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
@@ -1041,10 +1061,7 @@ async function testDisableBase() {
     const sidecar = emptyConfig()
     sidecar.agents = { explore: { parent: {}, disable_base: true, variants: { "explore-light": { name: "explore-light", model: "opencode/muse-spark-1.3-contributor-free" } } } }
     writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-    const realProfile = process.env.USERPROFILE
-    const realHome = process.env.HOME
-    process.env.USERPROFILE = tmpHome
-    process.env.HOME = tmpHome
+    const restoreHome = fakeHome(tmpHome)
     try {
       const fakeClient = {
         tui: { showToast: async () => true },
@@ -1072,8 +1089,7 @@ async function testDisableBase() {
       // Alias call: routes normally (rewrites to the hidden parent).
       await hooks["tool.execute.before"]({ tool: "task", sessionID: "ses_parent", callID: "c3" }, { args: { subagent_type: "explore-light", prompt: "x" } })
     } finally {
-      process.env.USERPROFILE = realProfile
-      process.env.HOME = realHome
+      restoreHome()
       rmSync(tmpHome, { recursive: true, force: true })
     }
   }
@@ -1103,10 +1119,7 @@ async function testDisableBase() {
     const sidecar = emptyConfig()
     sidecar.agents = { explore: { parent: {}, variants: { "explore-light": { name: "explore-light", model: "opencode/muse-spark-1.3-contributor-free" } } } }
     writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-    const realProfile = process.env.USERPROFILE
-    const realHome = process.env.HOME
-    process.env.USERPROFILE = tmpHome
-    process.env.HOME = tmpHome
+    const restoreHome = fakeHome(tmpHome)
     try {
       const sessions = new Map([
         ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
@@ -1227,8 +1240,7 @@ async function testDisableBase() {
         assert(!message.includes("ses_child_foreign"), "foreign-parent sessions excluded from suggestions")
       }
     } finally {
-      process.env.USERPROFILE = realProfile
-      process.env.HOME = realHome
+      restoreHome()
       rmSync(tmpHome, { recursive: true, force: true })
     }
   }
@@ -1256,10 +1268,7 @@ async function testDisableBase() {
       },
     }
     writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-    const realProfile = process.env.USERPROFILE
-    const realHome = process.env.HOME
-    process.env.USERPROFILE = tmpHome
-    process.env.HOME = tmpHome
+    const restoreHome = fakeHome(tmpHome)
     try {
       const sessions = new Map([
         ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
@@ -1422,8 +1431,7 @@ async function testDisableBase() {
         assert(candidates[2].variant === undefined, "ladder: unknown annotation tokens never attribute")
       }
     } finally {
-      process.env.USERPROFILE = realProfile
-      process.env.HOME = realHome
+      restoreHome()
       rmSync(tmpHome, { recursive: true, force: true })
     }
   }
@@ -1489,10 +1497,7 @@ async function testDisableBase() {
       general: { parent: {}, variants: { light: { name: "general-light", model: "opencode/muse-spark-1.3-contributor-free" } } },
     }
     writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-    const realProfile = process.env.USERPROFILE
-    const realHome = process.env.HOME
-    process.env.USERPROFILE = tmpHome
-    process.env.HOME = tmpHome
+    const restoreHome = fakeHome(tmpHome)
     try {
       const sessions = new Map([["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }]])
       const fakeClient = {
@@ -1522,8 +1527,7 @@ async function testDisableBase() {
       assert(healed.agents?.general?.disable_base === true, "self-heal pinned disable_base=true on disk")
       assert(healed.agents?.explore?.disable_base === false, "self-heal left the explicit just-hide alone")
     } finally {
-      process.env.USERPROFILE = realProfile
-      process.env.HOME = realHome
+      restoreHome()
       rmSync(tmpHome, { recursive: true, force: true })
     }
   }
@@ -1583,10 +1587,7 @@ async function testDisableBase() {
     const tmpHome = mkdtempSync(path.join(tmpdir(), "av-fallback-"))
     mkdirSync(path.join(tmpHome, ".config", "opencode"), { recursive: true })
     writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-    const realProfile = process.env.USERPROFILE
-    const realHome = process.env.HOME
-    process.env.USERPROFILE = tmpHome
-    process.env.HOME = tmpHome
+    const restoreHome = fakeHome(tmpHome)
     try {
       const sessions = new Map([
         ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
@@ -1675,8 +1676,7 @@ async function testDisableBase() {
       assert(baseResume.subagent_type === "explore", `base resume of an unattributed child executes as the parent (got ${baseResume.subagent_type})`)
       assert(baseResume.description === "resume base child (@explore-seek)", `base resume of an unattributed child is annotated as the default variant (got ${baseResume.description})`)
     } finally {
-      process.env.USERPROFILE = realProfile
-      process.env.HOME = realHome
+      restoreHome()
       rmSync(tmpHome, { recursive: true, force: true })
     }
   }
@@ -1728,10 +1728,7 @@ async function testCorrelationV2() {
   const sidecar = emptyConfig()
   sidecar.agents = { explore: { parent: {}, variants: { "explore-light": { name: "explore-light", model: "opencode/muse-spark-1.3-contributor-free", variant: "xhigh" } } } }
   writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-  const realProfile = process.env.USERPROFILE
-  const realHome = process.env.HOME
-  process.env.USERPROFILE = tmpHome
-  process.env.HOME = tmpHome
+  const restoreHome = fakeHome(tmpHome)
   const childPartFor = (child, callID) => ({
     id: `prt_${child}`, type: "tool", tool: "task", callID,
     state: { status: child === "ses_child_new" ? newPartStatus : "completed", input: { subagent_type: "explore" }, metadata: { sessionId: child } },
@@ -1881,8 +1878,7 @@ async function testCorrelationV2() {
   const ghostToast = toasts.find((toast) => toast.includes("never applied") && toast.includes("call_ghost"))
   assert(!ghostToast, `live-call alias fallback must not produce a ghost never-applied warning (got: ${ghostToast})`)
 
-  process.env.USERPROFILE = realProfile
-  process.env.HOME = realHome
+  restoreHome()
   rmSync(tmpHome, { recursive: true, force: true })
 }
 await testHistoryRepairSkipsRunningParts()
@@ -2337,10 +2333,7 @@ async function testFailedCallFinalization() {
   const tmpHome = mkdtempSync(path.join(tmpdir(), "av-failed-call-"))
   mkdirSync(path.join(tmpHome, ".config", "opencode"), { recursive: true })
   writeFileSync(path.join(tmpHome, ".config", "opencode", "agent-variants.jsonc"), JSON.stringify(sidecar), "utf8")
-  const realProfile = process.env.USERPROFILE
-  const realHome = process.env.HOME
-  process.env.USERPROFILE = tmpHome
-  process.env.HOME = tmpHome
+  const restoreHome = fakeHome(tmpHome)
   try {
     const sessions = new Map([
       ["ses_parent", { id: "ses_parent", model: { providerID: "closedrouter", modelID: "glm-5.3" } }],
@@ -2422,8 +2415,7 @@ async function testFailedCallFinalization() {
       assert(!extraWork, `success: the completion event after the after-hook does not repair again (${rig.patches.length} writes, ${rig.counter.reads - readsBefore} extra reads)`)
     }
   } finally {
-    process.env.USERPROFILE = realProfile
-    process.env.HOME = realHome
+    restoreHome()
     rmSync(tmpHome, { recursive: true, force: true })
   }
 }
